@@ -232,8 +232,24 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         return out
     }
 
-    fun search(i: Int, needle: String): List<List<FloatArray>> =
-        runCatching { page(i).search(needle).map { hit -> hit.map { it.toArray() } } }.getOrDefault(emptyList())
+    fun search(i: Int, needle: String, caseSensitive: Boolean = false, wholeWord: Boolean = false): List<List<FloatArray>> {
+        if (!caseSensitive && !wholeWord) return page(i).search(needle).map { hit -> hit.map { it.toArray() } }
+        val hits = mutableListOf<List<FloatArray>>()
+        for (block in text(i).blocks) for (line in block.lines ?: continue) {
+            val chars = line.chars ?: continue
+            val offsets = ArrayList<Int>()
+            val content = buildString {
+                chars.forEachIndexed { index, glyph ->
+                    appendCodePoint(glyph.c)
+                    repeat(Character.charCount(glyph.c)) { offsets.add(index) }
+                }
+            }
+            for (hit in matchingRanges(content, needle, caseSensitive, wholeWord)) {
+                hits.add((offsets[hit.first]..offsets[hit.last]).map { chars[it].quad.toArray() })
+            }
+        }
+        return hits
+    }
 
     /** Snaps a point to the word under it; returns start and end points (x0, y0, x1, y1) or null. */
     fun wordAt(i: Int, x: Float, y: Float): FloatArray? {

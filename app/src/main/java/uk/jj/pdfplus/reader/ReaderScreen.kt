@@ -250,11 +250,15 @@ private fun SearchBar(s: Session, onClose: () -> Unit) {
         IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close search") }
         OutlinedTextField(q, { q = it; s.search(it) }, Modifier.weight(1f), singleLine = true, placeholder = { Text("Find in document") })
         Text(
-            if (s.searchHits.isEmpty()) (if (s.searching) "…" else if (q.length >= 2) "0" else "") else "${s.searchIndex + 1}/${s.searchHits.size}" + if (s.searching) "…" else "",
+            if (s.searchHits.isEmpty()) (if (s.searching) "…" else if (q.isNotEmpty()) "0" else "") else "${s.searchIndex + 1}/${s.searchHits.size}" + if (s.searching) "…" else "",
             Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.labelLarge,
         )
         IconButton(onClick = { s.stepSearch(-1) }) { Icon(Icons.Default.KeyboardArrowUp, "Previous") }
         IconButton(onClick = { s.stepSearch(1) }) { Icon(Icons.Default.KeyboardArrowDown, "Next") }
+    }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(s.caseSensitive, { s.caseSensitive = !s.caseSensitive; s.search(q) }, { Text("Match case") })
+        FilterChip(s.wholeWord, { s.wholeWord = !s.wholeWord; s.search(q) }, { Text("Whole words") })
     }
 }
 

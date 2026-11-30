@@ -96,7 +96,7 @@ class PdfView(context: Context, private val scope: CoroutineScope) : View(contex
         private set
 
     private var generation = 0
-    private val baseCache = object : LruCache<Int, Bitmap>(72 * 1024 * 1024) {
+    private val baseCache = object : LruCache<Int, Bitmap>((Runtime.getRuntime().maxMemory() / 12).coerceIn(4L shl 20, 32L shl 20).toInt()) {
         override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
     }
     private val pending = HashSet<Int>()
@@ -184,6 +184,13 @@ class PdfView(context: Context, private val scope: CoroutineScope) : View(contex
         relayout(false)
         scrollToPage(page, animate = false)
         measureInBackground()
+    }
+
+    override fun onDetachedFromWindow() {
+        commitInk()
+        measureJob?.cancel()
+        clearBitmaps()
+        super.onDetachedFromWindow()
     }
 
     private var measureJob: Job? = null

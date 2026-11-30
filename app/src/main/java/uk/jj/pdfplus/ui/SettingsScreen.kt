@@ -94,6 +94,7 @@ fun SettingsTab(onAuthenticate: (String, () -> Unit) -> Unit, onUpdate: (Updates
         Line("Look for PDFs again", if (Library.scanning.value) "Scanning…" else "Scans the whole phone for PDF files.", "Scan") { Library.scan() }
         Line("Folders to leave out", p.excludedFolders.joinToString(", ") { it.substringAfterLast('/') }.ifBlank { "None" }, "Edit") { dialog = "excluded" }
         Toggle("Search inside documents", "Builds an index of the words in every PDF, once, in the background. " + Library.status.value, p.indexText) { p.indexText = it; if (it) Library.startIndexing() }
+        Line("Search index", "Rebuild after large library changes, or clear the stored text and pause indexing.", "Manage") { dialog = "index" }
 
         DriveSettings()
 
@@ -146,6 +147,7 @@ fun SettingsTab(onAuthenticate: (String, () -> Unit) -> Unit, onUpdate: (Updates
 
     val close = { dialog = "" }
     when (dialog) {
+        "index" -> ChoiceDialog("Manage search index", listOf("Rebuild from documents", "Clear index and pause"), -1, close) { Library.resetIndex(it == 0) }
         "author" -> { val f = remember { Field("Name", p.author) }; FormDialog("Your name on notes", listOf(f), "Save", onDismiss = close) { p.author = f.value.trim(); close() } }
         "excluded" -> {
             val f = remember { Field("One folder per line", p.excludedFolders.joinToString("\n"), lines = 4) }

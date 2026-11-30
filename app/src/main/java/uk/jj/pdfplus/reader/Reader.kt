@@ -104,6 +104,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
 
     // search
     var searchQuery by mutableStateOf("")
+    var caseSensitive by mutableStateOf(false)
+    var wholeWord by mutableStateOf(false)
     var searchHits by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
     var searchIndex by mutableIntStateOf(-1)
     var searching by mutableStateOf(false)
@@ -270,7 +272,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         searchJob?.cancel()
         searchQuery = q
         val d = doc
-        if (q.length < 2 || d == null) { searchHits = emptyList(); searchIndex = -1; view?.hits = emptyMap(); view?.currentHit = null; searching = false; return }
+        searchHits = emptyList(); searchIndex = -1; view?.hits = emptyMap(); view?.currentHit = null
+        if (q.isEmpty() || d == null) { searching = false; return }
         searching = true
         searchJob = scope.launch {
             val all = HashMap<Int, List<List<FloatArray>>>()
@@ -278,7 +281,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
             val order = (page until pageCount) + (0 until page)
             var shown = false
             for (i in order) {
-                val h = withContext(Mu) { d.search(i, q) }
+                val h = withContext(Mu) { runCatching { d.search(i, q, caseSensitive, wholeWord) }.getOrDefault(emptyList()) }
                 if (h.isNotEmpty()) {
                     all[i] = h
                     for (k in h.indices) flat.add(i to k)
