@@ -184,6 +184,7 @@ class MainActivity : FragmentActivity() {
     @Composable
     private fun Home() {
         var tab by remember { mutableIntStateOf(0) }
+        var shortcut by remember { mutableStateOf<String?>(null) }
         val tabs = listOf("Home" to Icons.Default.Home, "Files" to Icons.Default.Menu, "Tools" to Icons.Default.Build, "Settings" to Icons.Default.Settings)
         val grant = {
             runCatching { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))) }
@@ -192,9 +193,9 @@ class MainActivity : FragmentActivity() {
         }
         val body: @Composable () -> Unit = {
             when (tab) {
-                0 -> HomeTab(!hasAccess, grant) {}
+                0 -> HomeTab(!hasAccess, grant) { shortcut = it; tab = 2 }
                 1 -> FilesTab(privateUnlocked) { authenticate("Open the private folder") { privateUnlocked = true } }
-                2 -> ToolsTab()
+                2 -> ToolsTab(shortcut) { shortcut = null }
                 else -> SettingsTab({ title, ok -> authenticate(title, ok) }) { update = it }
             }
         }

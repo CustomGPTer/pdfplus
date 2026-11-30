@@ -78,7 +78,7 @@ private enum class T(val title: String, val about: String, val section: String) 
 private typealias Result = ToolResult
 
 @Composable
-fun ToolsTab() {
+fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var picking by remember { mutableStateOf<T?>(null) }
@@ -162,6 +162,16 @@ fun ToolsTab() {
             T.ANY2PDF -> pickAny.launch(arrayOf("*/*"))
             else -> picking = t
         }
+    }
+
+    var editShortcut by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(shortcut) {
+        if (shortcut == "EDIT") editShortcut = true else T.entries.firstOrNull { it.name == shortcut }?.let { start(it) }
+        if (shortcut != null) consumed()
+    }
+    if (editShortcut) FilePickerDialog("Choose a PDF to edit", multi = false, onDismiss = { editShortcut = false }) { files ->
+        editShortcut = false
+        files.firstOrNull()?.let { Reader.open(it.path); Reader.current?.startEditing = true }
     }
 
     LazyColumn(Modifier.fillMaxSize()) {
@@ -269,7 +279,6 @@ fun ToolsTab() {
                         Row(verticalAlignment = Alignment.CenterVertically) { Text(l, Modifier.weight(1f)); Switch(v, set) }
                 }) {
                     if (open.value.isEmpty() && owner.value.isEmpty()) ctx.toast("Enter at least one password.")
-                    else if (open.value.contains(',') || owner.value.contains(',')) ctx.toast("Passwords cannot contain commas.")
                     else { close(); run("Protecting") { p -> batch(files, "protected", progress = p) { input, target -> PdfTools.protect(input.path, target.path, open.value, owner.value, print, copy, edit, annotate) } } }
                 }
             }

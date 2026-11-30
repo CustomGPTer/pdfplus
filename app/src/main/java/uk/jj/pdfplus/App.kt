@@ -24,6 +24,7 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(this)
         prefs = Prefs(getSharedPreferences("settings", Context.MODE_PRIVATE))
         db = Db(this)
         File(cacheDir, "work").apply { deleteRecursively(); mkdirs() }

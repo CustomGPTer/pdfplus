@@ -105,7 +105,8 @@ enum class Panel { NONE, CONTENTS, VIEW, ANNOTS, PAGES, AI, SIGNATURES, LAYERS, 
 fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var group by remember(s) { mutableStateOf(Group.NONE) }
+    var group by remember(s) { mutableStateOf(if (s.startEditing) Group.EDIT else Group.NONE) }
+    LaunchedEffect(s) { s.startEditing = false }
     var panel by remember(s) { mutableStateOf(Panel.NONE) }
     var searching by remember(s) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
@@ -124,7 +125,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
 
     s.onExternalLink = { url -> ctx.openUrl(url) }
     LaunchedEffect(s.toast) { s.toast?.let { ctx.toast(it); s.toast = null } }
-    DisposableEffect(s) { onDispose { if (speaker.session === s) speaker.stop(); if (s.doc != null) s.savePosition() } }
+    DisposableEffect(s) { onDispose { if (speaker.session === s) speaker.stop(); if (s.doc != null) s.savePosition(); s.view?.commitInk(); s.view = null } }
 
     BackHandler {
         when {
@@ -409,10 +410,10 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
             val v = remember(d) { Field("Real length of that line", number = true) }
             var unit by remember { mutableStateOf("m") }
             FormDialog("Set the scale", listOf(v), "Set", "Type how long the line you just drew is in real life.", onDismiss = close, extra = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { for (u in listOf("mm", "m", "in", "ft")) FilterChip(unit == u, { unit = u }, { Text(u) }) }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) { for (u in listOf("mm", "cm", "m", "in", "ft", "yd")) FilterChip(unit == u, { unit = u }, { Text(u) }) }
             }) {
                 val real = v.value.toFloatOrNull()
-                if (real != null && real > 0 && d.points > 0) { s.setScale(real / d.points, unit); close(); s.pickTool(RTool.MEASURE) } else ctx.toast("Enter a number greater than zero.")
+                if (real != null && real > 0 && d.points > 0 && (real / d.points).isFinite()) { s.setScale(real / d.points, unit, d.page); close(); s.pickTool(RTool.MEASURE) } else ctx.toast("Enter a number greater than zero.")
             }
         }
         is RDialog.EditLine -> {

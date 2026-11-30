@@ -93,7 +93,8 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Per page: width, height, originX, originY in points. Filled lazily; unknown pages copy page 0. */
     var sizes: Array<FloatArray> = emptyArray()
         private set
-    private var sizesKnown = BooleanArray(0)
+    private val unmeasured = java.util.BitSet()
+    private var remaining = 0
     private var requiresFullSave = false
     private var pendingSave = false
 
@@ -129,9 +130,10 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     private fun initSizes() {
         pageCount = doc.countPages()
         val first = if (pageCount > 0) measure(0) else floatArrayOf(595f, 842f, 0f, 0f)
-        sizes = Array(pageCount) { first.copyOf() }
-        sizesKnown = BooleanArray(pageCount)
-        if (pageCount > 0) sizesKnown[0] = true
+        sizes = Array(pageCount) { first }
+        unmeasured.clear()
+        remaining = maxOf(0, pageCount - 1)
+        if (remaining > 0) unmeasured.set(1, pageCount)
     }
 
     private fun measure(i: Int): FloatArray {
@@ -142,22 +144,21 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Measures up to [max] not-yet-measured pages around [around]. Returns true if anything changed. */
     fun measureMore(around: Int, max: Int): Boolean {
         var changed = false
-        var done = 0
-        var d = 0
-        while (done < max && d < pageCount) {
-            for (i in intArrayOf(around + d, around - d)) {
-                if (i in 0 until pageCount && !sizesKnown[i]) {
-                    val m = runCatching { measure(i) }.getOrNull() ?: sizes[0].copyOf()
-                    if (!m.contentEquals(sizes[i])) changed = true
-                    sizes[i] = m; sizesKnown[i] = true; done++
-                }
-            }
-            d++
+        repeat(minOf(max, remaining)) {
+            val anchor = around.coerceIn(0, pageCount - 1)
+            val before = unmeasured.previousSetBit(anchor)
+            val after = unmeasured.nextSetBit(anchor)
+            val i = if (before < 0 || after >= 0 && after - anchor < anchor - before) after else before
+            val measured = runCatching { measure(i) }.getOrDefault(sizes[0])
+            if (!measured.contentEquals(sizes[i])) changed = true
+            sizes[i] = measured
+            unmeasured.clear(i)
+            remaining--
         }
         return changed
     }
 
-    val allMeasured: Boolean get() = sizesKnown.all { it }
+    val allMeasured: Boolean get() = remaining == 0
 
     fun page(i: Int): Page = pages.getOrPut(i) { doc.loadPage(i) }
     fun pdfPage(i: Int): PDFPage? = page(i) as? PDFPage
@@ -209,7 +210,8 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     }
 
     fun thumbnail(i: Int, widthPx: Int): Bitmap {
-        val s = sizes[i].let { if (sizesKnown[i]) it else measure(i).also { m -> sizes[i] = m; sizesKnown[i] = true } }
+        if (unmeasured[i]) measureMore(i, 1)
+        val s = sizes[i]
         val scale = widthPx / s[0]
         return render(i, scale, 0, 0, widthPx, Math.round(s[1] * scale), false)
     }
@@ -631,7 +633,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         val p = pdf ?: return
         if (!hasChanges) return
         if (!requiresFullSave && !pendingSave && p.countSignatures() > 0 && p.canBeSavedIncrementally()) {
-            p.save(path, "incremental")
+            saveAs(path, "incremental")
         } else {
             saveAs(path)
         }
@@ -646,6 +648,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         val safeOptions = (if (requiresFullSave) "garbage=4,compress" else options) + ",encrypt=keep"
         val tmp = File.createTempFile("pdfplus-", ".saving.pdf", dest.parentFile)
         try {
+            if (options == "incremental" && !requiresFullSave) File(path).copyTo(tmp, overwrite = true)
             p.save(tmp.absolutePath, safeOptions)
             check(tmp.length() > 0) { "The saved document was empty" }
             val verify = Document.openDocument(tmp.absolutePath)

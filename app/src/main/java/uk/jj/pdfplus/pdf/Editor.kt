@@ -245,6 +245,17 @@ object PageOps {
         pdf.insertPage(at, pdf.addPage(Rect(0f, 0f, s[0], s[1]), 0, pdf.newDictionary(), ""))
     }
 
+    fun duplicate(d: PdfDoc, selected: List<Int>) = d.operation("Arrange pages") { pdf ->
+        // Copy the complete page into an independent document before grafting it back.
+        val copy = com.artifex.mupdf.fitz.PDFDocument()
+        try {
+            for (index in selected.sortedDescending()) {
+                copy.graftPage(-1, pdf, index)
+                pdf.graftPage(index + 1, copy, copy.countPages() - 1)
+            }
+        } finally { copy.destroy() }
+    }
+
     fun insertFrom(d: PdfDoc, at: Int, path: String) = d.operation("Insert pages") { pdf ->
         val o = PdfTools.openPdf(path)
         try { for (i in 0 until o.countPages()) pdf.graftPage(at + i, o, i) } finally { o.destroy() }
