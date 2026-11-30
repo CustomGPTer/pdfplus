@@ -32,7 +32,7 @@ internal object ToolJobs {
     val outputDirectory: File get() = checkNotNull(staging)
     private val cancel = AtomicBoolean(false)
     fun requestCancel() { cancel.set(true) }
-    fun checkpoint() { if (cancel.get()) throw CancellationException("Operation cancelled") }
+    fun checkpoint() { if (busy != null && cancel.get()) throw CancellationException("Operation cancelled") }
 
     fun run(label: String, work: suspend ((Int, Int) -> Unit) -> ToolResult) {
         if (busy != null) return
