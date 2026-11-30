@@ -124,6 +124,70 @@ class DocumentDeviceTest {
         read(report) { assertEquals(1, it.pageCount) }
     }
 
+    @Test fun failedExportKeepsOriginalAndEdits() {
+        val original = blank()
+        val bytes = original.readBytes()
+        read(original) { pdf ->
+            pdf.addNote(0, 40f, 40f, "Still here", android.graphics.Color.BLUE)
+            assertTrue(runCatching { pdf.saveAs(File(work, "absent/child.pdf").path) }.isFailure)
+            assertArrayEquals(bytes, original.readBytes())
+            assertTrue(pdf.hasChanges)
+            pdf.save()
+        }
+        read(original) { assertTrue(it.annots(0).any { a -> a.contents == "Still here" }) }
+    }
+
+    @Test fun formValuePersistsAfterSave() {
+        val original = blank()
+        read(original) { pdf ->
+            assertTrue(Editor.addTextField(pdf, 0, RectF(50f, 50f, 260f, 105f), false))
+            pdf.setWidgetText(0, 0, "Approved")
+            pdf.save()
+        }
+        read(original) { assertEquals("Approved", it.rawWidget(0, 0)?.value) }
+    }
+
+    @Test fun indexChangeAndPrivateCollectionVisibility() {
+        val original = blank()
+        val db = App.db
+        val id = db.addCollection("Fixture " + work.name)
+        try {
+            db.ensure(original.path, original.name, original.length(), 101L)
+            db.addBookmark(original.path, 1, "Drawing")
+            db.setInCollection(id, original.path, true)
+            db.indexPages(original.path, listOf(0 to "xyztokensite"), 101L)
+            assertTrue(db.searchText("xyztokensite").any { it.path == original.path })
+            db.refreshAfterSave(original.path, original.length(), 102L, 2)
+            assertFalse(db.searchText("xyztokensite").any { it.path == original.path })
+            db.indexPages(original.path, listOf(0 to "outdatedxyztoken"), 101L)
+            assertFalse(db.searchText("outdatedxyztoken").any { it.path == original.path })
+            db.setSource(original.path, "private")
+            assertTrue(db.collectionFiles(id).isEmpty())
+            assertEquals("Drawing", db.bookmarks(original.path).single().label)
+        } finally { db.deleteCollection(id); db.remove(original.path) }
+    }
+
+    @Test fun offlineOcrOnlyAddsTextToRequestedPage() {
+        val picture = File(work, "scan.png")
+        val bmp = android.graphics.Bitmap.createBitmap(1200, 900, android.graphics.Bitmap.Config.ARGB_8888)
+        try {
+            android.graphics.Canvas(bmp).apply {
+                drawColor(android.graphics.Color.WHITE)
+                drawText("SITE DRAWING", 100f, 350f, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.BLACK; textSize = 100f })
+            }
+            picture.outputStream().use { assertTrue(bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally { bmp.recycle() }
+        val original = File(work, "scans.pdf")
+        val searchable = File(work, "searchable.pdf")
+        PdfTools.imagesToPdf(listOf(picture.path, picture.path), original.path, true)
+        val count = kotlinx.coroutines.runBlocking { uk.jj.pdfplus.extras.Ocr.makeSearchable(original.path, searchable.path, { _, _ -> }, range = "2") }
+        assertEquals(1, count)
+        read(searchable) { pdf ->
+            assertTrue(pdf.pageText(0).isBlank())
+            assertTrue(pdf.pageText(1).contains("SITE", ignoreCase = true))
+        }
+    }
+
     @Test fun viewIntentSurvivesActivityRecreation() {
         val file = blank()
         val intent = Intent(App.instance, MainActivity::class.java).setAction(Intent.ACTION_VIEW)
