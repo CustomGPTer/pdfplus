@@ -146,7 +146,7 @@ object Editor {
     private fun acroForm(pdf: PDFDocument): PDFObject {
         val root = pdf.trailer.get("Root").resolve()
         var af = root.get("AcroForm")
-        if (af == null || af.isNull) { af = pdf.addObject(pdf.newDictionary()); root.put("AcroForm", af) }
+        if (af == null || af.isNull) { af = pdf.createObject().also { it.writeObject(pdf.newDictionary()) }; root.put("AcroForm", af) }
         af = af.resolve()
         if (af.get("Fields").let { it == null || it.isNull }) af.put("Fields", pdf.newArray())
         if (af.get("DA").let { it == null || it.isNull }) af.put("DA", "/Helv 0 Tf 0 g")
@@ -166,8 +166,8 @@ object Editor {
 
     private fun attach(pdf: PDFDocument, page: Int, widget: PDFObject) {
         val pageObj = pdf.findPage(page)
-        widget.put("P", pageObj)
-        val ref = pdf.addObject(widget)
+        if (pageObj.isIndirect) widget.put("P", pageObj)
+        val ref = pdf.createObject().also { it.writeObject(widget) }
         var annots = pageObj.get("Annots")
         if (annots == null || annots.isNull) { annots = pdf.newArray(); pageObj.put("Annots", annots) }
         annots.resolve().push(ref)
@@ -261,7 +261,7 @@ object PageOps {
         val original = source.get("Annots")
         if (original == null || !original.isArray || original.size() == 0) return
         val annotations = pdf.newArray()
-        val copies = (0 until original.size()).map { pdf.addObject(pdf.newDictionary()) }
+        val copies = (0 until original.size()).map { pdf.createObject().also { it.writeObject(pdf.newDictionary()) } }
         val references = (0 until original.size()).associate { original.get(it).asIndirect() to copies[it] }
         val fields = pdf.trailer.get("Root")?.get("AcroForm")?.get("Fields")
         for (i in copies.indices) {
@@ -275,7 +275,7 @@ object PageOps {
                 if (signature && name in setOf("V", "DV", "AP", "AS")) continue
                 to.put(key, from.get(key))
             }
-            to.put("P", target)
+            if (target.isIndirect) to.put("P", target)
             to.put("NM", java.util.UUID.randomUUID().toString())
             for (link in listOf("Popup", "IRT", "Parent")) {
                 if (widget && link == "Parent") continue
