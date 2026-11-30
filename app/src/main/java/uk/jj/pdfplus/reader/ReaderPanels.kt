@@ -116,8 +116,18 @@ fun PageThumb(s: Session, i: Int, modifier: Modifier = Modifier) {
     }
 }
 
+internal val PanelInReader = androidx.compose.runtime.staticCompositionLocalOf { false }
+
 @Composable
 private fun Sheet(onClose: () -> Unit, title: String, content: @Composable () -> Unit) {
+    if (PanelInReader.current) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(12.dp)) {
+            TextButton(onClick = onClose) { Text("Close") }
+            Text(title, style = MaterialTheme.typography.titleLarge)
+            content()
+        }
+        return
+    }
     ModalBottomSheet(onDismissRequest = onClose) {
         Column(Modifier.padding(horizontal = 16.dp).navigationBarsPadding()) {
             Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp))
@@ -129,7 +139,7 @@ private fun Sheet(onClose: () -> Unit, title: String, content: @Composable () ->
 
 @Composable
 private fun FullScreen(onClose: () -> Unit, title: String, actions: @Composable () -> Unit = {}, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val body: @Composable () -> Unit = {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -142,6 +152,8 @@ private fun FullScreen(onClose: () -> Unit, title: String, actions: @Composable 
             }
         }
     }
+    if (PanelInReader.current) body() else Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) { body() }
+
 }
 
 @Composable

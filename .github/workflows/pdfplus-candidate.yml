@@ -51,11 +51,17 @@ jobs:
           arch: x86_64
           target: google_apis
           disable-animations: true
-          script: bash gradlew --offline :app:connectedDebugAndroidTest
+          script: |
+            adb shell am start -W -n uk.jj.pdfplus/.MainActivity
+            sleep 4
+            adb exec-out screencap -p > pdfplus-home.png
+            bash gradlew :app:connectedDebugAndroidTest
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pdfplus-device-results
-          path: app/build/outputs/androidTest-results/connected/
+          path: |
+            app/build/outputs/androidTest-results/connected/
+            pdfplus-home.png
           if-no-files-found: ignore
           retention-days: 3
