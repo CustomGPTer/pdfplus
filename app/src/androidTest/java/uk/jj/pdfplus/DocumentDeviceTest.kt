@@ -188,7 +188,7 @@ class DocumentDeviceTest {
         }
     }
 
-    @Test fun signedDocumentDistinguishesIntegrityFromCertificateTrust() {
+    @Test(timeout = 60000) fun signedDocumentDistinguishesIntegrityFromCertificateTrust() {
         val original = blank(1)
         val pair = java.security.KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         val subject = org.bouncycastle.asn1.x500.X500Name("CN=PDF Plus Device Test")

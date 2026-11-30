@@ -1,5 +1,6 @@
 # Never publish the signing key: anyone holding it could ship updates that install over PDF+.
 pdfplus-release.jks
+pdfplus-keystore-passwords.txt
 signing.properties
 local.properties
 .gradle/
