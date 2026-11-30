@@ -21,7 +21,7 @@ android {
         targetSdk = 35
         versionCode = 4
         versionName = "1.0.2"
-        ndk { abiFilters += "arm64-v8a" }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -36,7 +36,9 @@ android {
     }
 
     buildTypes {
+        debug { ndk { abiFilters += setOf("x86_64", "arm64-v8a") } }
         release {
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -81,5 +83,8 @@ dependencies {
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0-beta1")
     implementation("com.google.android.gms:play-services-auth:21.3.0")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
     testImplementation("junit:junit:4.13.2")
 }

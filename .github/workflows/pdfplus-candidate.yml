@@ -16,6 +16,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - name: Install Android build components
         run: 'if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! -d "$ANDROID_HOME/build-tools/36.0.0" ]]; then "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"; fi'
       - name: Test and assemble unsigned candidate
@@ -25,4 +26,36 @@ jobs:
           name: pdfplus-unsigned-candidate
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          retention-days: 3
+  device:
+    if: contains(github.event.head_commit.message, '[device]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Enable hardware acceleration
+        run: sudo chmod a+rw /dev/kvm
+      - name: Build device tests
+        run: bash gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Run PDF workflows on Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: bash gradlew --offline :app:connectedDebugAndroidTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdfplus-device-results
+          path: app/build/outputs/androidTest-results/connected/
+          if-no-files-found: ignore
           retention-days: 3
