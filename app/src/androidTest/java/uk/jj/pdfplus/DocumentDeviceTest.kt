@@ -188,6 +188,33 @@ class DocumentDeviceTest {
         }
     }
 
+    @Test fun signedDocumentDistinguishesIntegrityFromCertificateTrust() {
+        val original = blank(1)
+        val pair = java.security.KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val subject = org.bouncycastle.asn1.x500.X500Name("CN=PDF Plus Device Test")
+        val now = System.currentTimeMillis()
+        val builder = org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder(subject, java.math.BigInteger.ONE,
+            java.util.Date(now - 86400000), java.util.Date(now + 86400000), subject, pair.public)
+        val certificate = org.bouncycastle.cert.jcajce.JcaX509CertificateConverter().getCertificate(
+            builder.build(org.bouncycastle.operator.jcajce.JcaContentSignerBuilder("SHA256withRSA").build(pair.private)))
+        val signer = uk.jj.pdfplus.sign.DigitalId.signer(uk.jj.pdfplus.sign.DigitalId.Loaded(pair.private, listOf(certificate)))
+        try {
+            read(original) { pdf ->
+                val index = Editor.addSignatureField(pdf, 0, RectF(30f, 40f, 210f, 100f))
+                val widget = checkNotNull(pdf.rawWidget(0, index))
+                assertTrue(widget.sign(signer, 31, null, "Fixture", "Device test"))
+                pdf.save()
+            }
+        } finally { signer.destroy() }
+        read(original) { pdf ->
+            val widget = checkNotNull(pdf.rawWidget(0, 0))
+            assertTrue(widget.isSigned)
+            val report = uk.jj.pdfplus.sign.SignatureCheck.report(widget)
+            assertTrue(report, report.contains("Signed content matches its signature"))
+            assertTrue(report, report.contains("could not be established"))
+        }
+    }
+
     @Test fun viewIntentSurvivesActivityRecreation() {
         val file = blank()
         val intent = Intent(App.instance, MainActivity::class.java).setAction(Intent.ACTION_VIEW)
