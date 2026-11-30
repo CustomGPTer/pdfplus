@@ -63,6 +63,30 @@ interface PdfViewListener {
 @SuppressLint("ViewConstructor")
 class PdfView(context: Context, private val scope: CoroutineScope) : View(context) {
 
+    init { isFocusable = true; importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
+
+    override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        val count = doc?.pageCount ?: 0
+        info.className = "android.widget.ScrollView"
+        info.contentDescription = if (count == 0) "Document" else "Document page ${currentPage + 1} of $count. Use Reading view for page text."
+        info.isScrollable = count > 1
+        if (currentPage + 1 < count) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+        if (currentPage > 0) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+    }
+    override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
+        val step = when (action) {
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> 1
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> -1
+            else -> return super.performAccessibilityAction(action, arguments)
+        }
+        val target = currentPage + step
+        if (target !in 0 until (doc?.pageCount ?: 0)) return false
+        scrollToPage(target)
+        sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SCROLLED)
+        return true
+    }
+
     var listener: PdfViewListener = object : PdfViewListener {}
     var doc: PdfDoc? = null
         private set

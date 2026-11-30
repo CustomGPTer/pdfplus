@@ -62,6 +62,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -110,6 +119,8 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     var panel by remember(s) { mutableStateOf(Panel.NONE) }
     var searching by remember(s) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var tabs by remember { mutableStateOf(false) }
+    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 720
     var confirmRedact by remember { mutableStateOf(false) }
     val night = s.colourMode == "night"
 
@@ -129,6 +140,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
 
     BackHandler {
         when {
+            panel != Panel.NONE -> panel = Panel.NONE
             searching -> { searching = false; s.search("") }
             s.tool != RTool.NONE -> s.pickTool(s.tool)
             group != Group.NONE -> group = Group.NONE
@@ -137,7 +149,8 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(if (night) Color.Black else Color(0xFFDADCE0))) {
+    Row(Modifier.fillMaxSize()) {
+    Box(Modifier.weight(1f).fillMaxSize().background(if (night) Color.Black else Color(0xFFDADCE0))) {
         androidx.compose.runtime.key(s) {
             AndroidView(factory = { c -> PdfView(c, App.instance.scope).also { s.attach(it) } }, modifier = Modifier.fillMaxSize())
         }
@@ -148,7 +161,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         AnimatedVisibility(s.barsVisible || searching, Modifier.align(Alignment.TopCenter)) {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer, shadowElevation = 3.dp) {
                 Column(Modifier.statusBarsPadding()) {
-                    if (searching) SearchBar(s) { searching = false; s.search("") } else Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (searching) SearchBar(s) { searching = false; s.search("") } else Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                         Column(Modifier.weight(1f)) {
                             Text(s.name.removeSuffix(".pdf"), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
@@ -174,6 +187,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                                 item("Share") { s.save { ctx.shareFiles(listOf(File(s.path))) } }
                                 item("Print", s.doc?.printAllowed == true) { s.save { s.printFrom(ctx) } }
                                 item("Properties") { panel = Panel.PROPERTIES }
+                                item("Manage tabs") { tabs = true }
                                 item("Close this tab") { Reader.closeTab(s); if (Reader.current == null) onBack() }
                             }
                         }
@@ -182,7 +196,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                         for (t in Reader.sessions.filter { !it.isPrivate || it === s }) FilterChip(
                             selected = t === s, onClick = { Reader.current = t },
                             label = { Text(t.name.removeSuffix(".pdf").take(22), maxLines = 1) },
-                            trailingIcon = { Icon(Icons.Default.Close, "Close tab", Modifier.size(16.dp).clickable { Reader.closeTab(t); if (Reader.current == null) onBack() }) },
+
                         )
                     }
                 }
@@ -217,7 +231,10 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainer, shadowElevation = 6.dp) {
                     Column(Modifier.navigationBarsPadding()) {
                         if (group == Group.NONE) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            for (g in Group.entries.drop(1)) TextButton(onClick = { group = g; if (g == Group.SIGN) Unit }) { Text(g.label) }
+                            for (g in Group.entries.drop(1)) TextButton(onClick = { group = g }) {
+                                Icon(when (g) { Group.ANNOTATE -> Icons.Default.Edit; Group.SIGN -> Icons.Default.Gesture; Group.FORMS -> Icons.Default.List; Group.MEASURE -> Icons.Default.Straighten; else -> Icons.Default.Build }, null, Modifier.size(18.dp))
+                                Text(g.label, Modifier.padding(start = 4.dp))
+                            }
                             TextButton(onClick = { panel = Panel.PAGES }) { Text("Pages") }
                         } else ToolStrip(s, group, onDone = { if (s.tool != RTool.NONE) s.pickTool(s.tool); group = Group.NONE }, onPanel = { panel = it }, onPickImage = { pickImage.launch("image/*") }, onRedact = { confirmRedact = true })
                     }
@@ -226,6 +243,29 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         }
     }
 
+    if (wide && panel != Panel.NONE) {
+        Surface(Modifier.weight(.78f).fillMaxSize(), tonalElevation = 3.dp) {
+            androidx.compose.runtime.CompositionLocalProvider(PanelInReader provides true) {
+                ReaderPanels(s, speaker, panel, { panel = Panel.NONE }, { panel = it })
+            }
+        }
+    }
+    }
+
+    if (tabs) {
+        val visible = Reader.sessions.filter { !it.isPrivate || it === s }
+        AlertDialog(onDismissRequest = { tabs = false }, title = { Text("Open documents") }, text = {
+            androidx.compose.foundation.lazy.LazyColumn { items(visible.size) { index ->
+                val tab = visible[index]
+                Column {
+                    TextButton(onClick = { tabs = false; Reader.current = tab }) { Text(tab.name + if (tab.unsaved) " · Unsaved" else "") }
+                    Row { TextButton(enabled = tab.doc != null, onClick = { tab.save { ctx.toast("Saved ${tab.name}") } }) { Text("Save") }
+                        TextButton(onClick = { tabs = false; Reader.closeTab(tab) }) { Text("Close") } }
+                }
+            } }
+        }, confirmButton = { TextButton(onClick = { tabs = false; Reader.saveAndClose(visible) }) { Text("Save and close all") } },
+           dismissButton = { TextButton(onClick = { tabs = false }) { Text("Done") } })
+    }
     if (confirmRedact) ConfirmDialog("Apply redactions?", "Everything under the redaction marks in this document is removed for good and replaced with black boxes. This cannot be undone after you save.", "Redact", { confirmRedact = false }) {
         scope.launch {
             val n = s.read { it.applyRedactions(-1, true) } ?: 0
@@ -235,7 +275,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     }
 
     ReaderDialogs(s, onPanel = { panel = it })
-    ReaderPanels(s, speaker, panel, onClose = { panel = Panel.NONE }, onPanel = { panel = it })
+    if (!wide) ReaderPanels(s, speaker, panel, onClose = { panel = Panel.NONE }, onPanel = { panel = it })
 }
 
 private fun copyDialog(s: Session, flatten: Boolean, done: (Boolean, File) -> Unit) {
@@ -275,10 +315,14 @@ private fun Act(label: String, onClick: () -> Unit) = TextButton(onClick = onCli
 
 @Composable
 fun Swatch(color: Int, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.padding(4.dp).size(26.dp).clip(CircleShape).background(Color(color))
-            .border(if (selected) 3.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape).clickable(onClick = onClick)
-    )
+    val name = when (color) {
+        android.graphics.Color.BLACK -> "Black"
+        android.graphics.Color.WHITE -> "White"
+        else -> "Colour #%06X".format(color and 0xffffff)
+    }
+    Box(Modifier.size(48.dp).clickable(onClick = onClick).semantics { contentDescription = name + if (selected) ", selected" else "" }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(26.dp).clip(CircleShape).background(Color(color)).border(if (selected) 3.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+    }
 }
 
 @Composable

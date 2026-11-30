@@ -543,6 +543,17 @@ object Reader {
         }
     }
 
+    fun saveAndClose(tabs: List<Session>) {
+        fun next(index: Int) {
+            val tab = tabs.getOrNull(index) ?: return
+            if (tab !in sessions) return next(index + 1)
+            if (tab.loading) { current = tab; tab.toast = "Wait for this document to finish opening."; return }
+            val close = { closeTab(tab, finished = { next(index + 1) }) }
+            if (tab.doc == null) close() else tab.save(failed = { current = tab }, then = close)
+        }
+        next(0)
+    }
+
     /** Save open edits and close the native handle before a file is renamed, moved or deleted. */
     fun prepareFileOperation(path: String, finished: () -> Unit) {
         val s = sessions.firstOrNull { it.path == path } ?: return finished()
