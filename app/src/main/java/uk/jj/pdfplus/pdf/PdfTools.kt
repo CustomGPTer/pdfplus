@@ -83,13 +83,14 @@ object PdfTools {
 
     /** Splits into files of [every] pages each. Returns the files written. */
     fun split(input: String, every: Int, outDir: File, baseName: String): List<File> {
-        val src = openPdf(input)
+        val src = openPdf(input, permission = Document.PERMISSION_ASSEMBLE)
         val out = ArrayList<File>()
         try {
             val n = src.countPages()
             var start = 0
             var part = 1
             while (start < n) {
+                uk.jj.pdfplus.ui.ToolJobs.checkpoint()
                 val end = min(n, start + max(1, every))
                 val dst = PDFDocument()
                 try {
@@ -250,8 +251,17 @@ object PdfTools {
         val margin = 28f
         val x = when (position % 3) { 0 -> (b.x0 + b.x1 - w) / 2f; 1 -> b.x1 - margin - w; else -> b.x0 + margin }
         val y = if (position < 3) b.y1 - margin + size * 0.3f else b.y0 + margin
-        ensureFont(doc, pageNo, fo, 1f)
-        appendContent(doc, pageNo, textCmd(text, size, x, y, rgb))
+        if (text.any { it.code > 126 }) {
+            textOverlay(doc, pageNo) { canvas ->
+                val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { textSize = size; color = android.graphics.Color.rgb(rgb[0], rgb[1], rgb[2]) }
+                val width = paint.measureText(text)
+                val left = when (position % 3) { 0 -> (b.x0 + b.x1 - width) / 2; 1 -> b.x1 - margin - width; else -> b.x0 + margin }
+                canvas.drawText(text, left, y, paint)
+            }
+        } else {
+            ensureFont(doc, pageNo, fo, 1f)
+            appendContent(doc, pageNo, textCmd(text, size, x, y, rgb))
+        }
     }
 
     fun headerFooter(input: String, out: String, header: String, footer: String, size: Float) {
@@ -281,6 +291,14 @@ object PdfTools {
                 val cx = (b.x0 + b.x1) / 2f; val cy = (b.y0 + b.y1) / 2f
                 val x = cx - (cos(a) * w / 2).toFloat() - (sin(a) * size * 0.35).toFloat()
                 val y = cy + (sin(a) * w / 2).toFloat() + (cos(a) * size * 0.35).toFloat()
+                if (text.any { it.code > 126 }) {
+                    textOverlay(doc, i) { canvas ->
+                        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { this.color = color; alpha = (255 * opacity).toInt(); textSize = size; textAlign = android.graphics.Paint.Align.CENTER }
+                        canvas.rotate(-angle, cx, cy)
+                        canvas.drawText(text, cx, cy + size * .35f, paint)
+                    }
+                    continue
+                }
                 ensureFont(doc, i, fo, opacity)
                 appendContent(doc, i, textCmd(text, size, x, y, color.toRgb(), angle, opacity))
             }
@@ -290,23 +308,72 @@ object PdfTools {
 
     class OcrLine(val text: String, val x: Float, val y: Float, val w: Float, val h: Float)
 
-    /** Adds invisible, selectable text over a page: used to make scans searchable. Coordinates in points. */
-    fun addTextLayer(doc: PDFDocument, pageNo: Int, lines: List<OcrLine>, font: Font, fontObj: PDFObject) {
-        if (lines.isEmpty()) return
-        ensureFont(doc, pageNo, fontObj, 1f)
-        val sb = StringBuilder()
-        for (l in lines) {
-            val size = max(4f, l.h * 0.8f)
-            val natural = textWidth(font, l.text, size)
-            if (natural <= 0f) continue
-            val scale = (l.w / natural * 100f).coerceIn(20f, 500f)
-            sb.append(textCmd(l.text, size, l.x, l.y + l.h * 0.82f, floatArrayOf(0f, 0f, 0f), invisible = true, hScale = scale))
+    /** Android shapes and embeds system fonts, including fallback fonts for mixed scripts. */
+    private fun textOverlay(doc: PDFDocument, pageNo: Int, invisible: Boolean = false, draw: (android.graphics.Canvas) -> Unit) {
+        val source = doc.loadPage(pageNo)
+        val bounds = try { source.bounds } finally { source.destroy() }
+        val w = kotlin.math.ceil(bounds.x1 - bounds.x0).toInt().coerceAtLeast(1)
+        val h = kotlin.math.ceil(bounds.y1 - bounds.y0).toInt().coerceAtLeast(1)
+        val surface = android.graphics.pdf.PdfDocument()
+        val bytes = ByteArrayOutputStream()
+        try {
+            val page = surface.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(w, h, 1).create())
+            try { page.canvas.translate(-bounds.x0, -bounds.y0); draw(page.canvas) } finally { surface.finishPage(page) }
+            surface.writeTo(bytes)
+        } finally { surface.close() }
+        val generated = Document.openDocument(bytes.toByteArray(), "pdf")
+        try {
+            val page = generated.asPDF().findPage(0)
+            val form = doc.newDictionary()
+            form.put("Type", doc.newName("XObject")); form.put("Subtype", doc.newName("Form"))
+            if (invisible) { val group = doc.newDictionary(); group.put("S", doc.newName("Transparency")); group.put("I", true); form.put("Group", group) }
+            form.put("BBox", doc.graftObject(page.getInheritable("MediaBox")))
+            form.put("Resources", doc.graftObject(page.getInheritable("Resources")))
+            val contents = page.get("Contents")
+            val buffer = com.artifex.mupdf.fitz.Buffer()
+            try {
+                if (contents.isArray) for (n in 0 until contents.size()) { buffer.writeBytes(contents.get(n).readStream()); buffer.writeBytes(byteArrayOf(10)) }
+                else buffer.writeBytes(contents.readStream())
+                val ref = doc.addStream(buffer, form)
+                val key = "PdfPlusText" + ref.asIndirect()
+                val resources = resources(doc, doc.findPage(pageNo))
+                subDict(doc, resources, "XObject").put(key, ref)
+                val state = if (invisible) {
+                    val gs = doc.newDictionary(); gs.put("ca", 0f); gs.put("CA", 0f)
+                    val stateName = key + "Hidden"
+                    subDict(doc, resources, "ExtGState").put(stateName, gs)
+                    "/$stateName gs "
+                } else ""
+                appendContent(doc, pageNo, "${state}1 0 0 -1 ${f(bounds.x0)} ${f(bounds.y0 + h)} cm /$key Do")
+            } finally { buffer.destroy() }
+        } finally { generated.destroy() }
+    }
+
+    fun unicodeTextLayer(doc: PDFDocument, pageNo: Int, lines: List<OcrLine>) = textOverlay(doc, pageNo, invisible = true) { canvas ->
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        for (line in lines) {
+            paint.textSize = max(4f, line.h * .8f)
+            paint.textScaleX = 1f
+            val width = paint.measureText(line.text)
+            if (width > 0) {
+                paint.textScaleX = (line.w / width).coerceIn(.2f, 5f)
+                canvas.drawText(line.text, line.x, line.y + line.h * .82f, paint)
+            }
         }
-        appendContent(doc, pageNo, sb.toString())
     }
 
     /** Draws replacement text straight onto the page (used by the basic text editor). */
     fun drawText(doc: PDFDocument, pageNo: Int, text: String, x: Float, baseline: Float, size: Float, color: Int, fontName: String) {
+        if (text.any { it.code > 126 }) {
+            textOverlay(doc, pageNo) { canvas ->
+                val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    this.color = color; textSize = size
+                    typeface = android.graphics.Typeface.create(if (fontName.contains("Times")) "serif" else if (fontName.contains("Courier")) "monospace" else "sans-serif", if (fontName.contains("Bold")) 1 else 0)
+                }
+                canvas.drawText(text, x, baseline, paint)
+            }
+            return
+        }
         val font = Font(fontName)
         try {
             val fo = doc.addSimpleFont(font, 0)
@@ -414,7 +481,7 @@ object PdfTools {
                     val png = try { pix.asPNG().asByteArray() } finally { pix.destroy(); img.destroy() }
                     val opts = BitmapFactory.Options()
                     var sample = 1
-                    while (max(w, h) / (sample * 2) >= maxDim) sample *= 2
+                    while (max(w, h) / sample > maxDim * 1.25f) sample *= 2
                     opts.inSampleSize = sample
                     val bmp = BitmapFactory.decodeByteArray(png, 0, png.size, opts) ?: return@runCatching
                     val scaled = if (max(bmp.width, bmp.height) > maxDim) {
@@ -470,7 +537,7 @@ object PdfTools {
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0) return null
         var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim) sample *= 2
+        while (max(bounds.outWidth, bounds.outHeight) / sample > maxDim * 1.25f) sample *= 2
         var bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
         val rot = runCatching {
             when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) { 6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f }
@@ -483,28 +550,51 @@ object PdfTools {
     }
 
     /** fit: true = each page is A4 with the picture centred, false = page matches the picture. */
-    fun imagesToPdf(images: List<String>, out: String, fit: Boolean, quality: Int = 85, progress: (Int, Int) -> Unit = { _, _ -> }) {
+    fun imagesToPdf(images: List<String>, out: String, fit: Boolean, quality: Int = 85, paper: String = "A4", dpi: Int = 220, colour: String = "Colour", progress: (Int, Int) -> Unit = { _, _ -> }) {
         require(images.isNotEmpty()) { "Choose at least one readable image" }
         val doc = PDFDocument()
         try {
             images.forEachIndexed { n, path ->
                 progress(n, images.size)
-                val bmp = loadUpright(path, 2600) ?: throw IllegalArgumentException("Could not read image ${n + 1}")
-                val bos = ByteArrayOutputStream(); bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
-                addImagePage(doc, bos.toByteArray(), bmp.width, bmp.height, fit); bmp.recycle()
+                val longest = when (paper) { "A3" -> 16.54f; "Letter" -> 11f; else -> 11.70f }
+                val bmp = loadUpright(path, (longest * dpi).toInt().coerceIn(512, 4962)) ?: error("Could not read image ${n + 1}")
+                try {
+                    val adjusted = if (colour == "Colour") bmp else {
+                        val out = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                        val row = IntArray(out.width)
+                        for (y in 0 until out.height) {
+                            out.getPixels(row, 0, out.width, 0, y, out.width, 1)
+                            for (x in row.indices) {
+                                val c = row[x]
+                                val grey = (android.graphics.Color.red(c) * 77 + android.graphics.Color.green(c) * 150 + android.graphics.Color.blue(c) * 29) shr 8
+                                val v = if (colour == "Black and white") (if (grey >= 160) 255 else 0) else grey
+                                row[x] = android.graphics.Color.argb(android.graphics.Color.alpha(c), v, v, v)
+                            }
+                            out.setPixels(row, 0, out.width, 0, y, out.width, 1)
+                        }
+                        out
+                    }
+                    try {
+                        val bytes = ByteArrayOutputStream()
+                        val lossless = quality == 100 || adjusted.hasAlpha()
+                        check(adjusted.compress(if (lossless) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, quality, bytes))
+                        addImagePage(doc, bytes.toByteArray(), bmp.width, bmp.height, fit, paper)
+                    } finally { if (adjusted !== bmp) adjusted.recycle() }
+                } finally { bmp.recycle() }
             }
             doc.save(out, SAVE)
         } finally { doc.destroy() }
     }
 
-    fun addImagePage(doc: PDFDocument, jpeg: ByteArray, w: Int, h: Int, fit: Boolean) {
+    fun addImagePage(doc: PDFDocument, jpeg: ByteArray, w: Int, h: Int, fit: Boolean, paper: String = "A4") {
         val img = Image(jpeg)
         try {
             val ref = doc.addImage(img)
             val pw: Float; val ph: Float; val dw: Float; val dh: Float
             if (fit) {
                 val land = w > h
-                pw = if (land) 842f else 595f; ph = if (land) 595f else 842f
+                val (short, long) = when (paper) { "Letter" -> 612f to 792f; "A3" -> 842f to 1191f; else -> 595f to 842f }
+                pw = if (land) long else short; ph = if (land) short else long
                 val k = min((pw - 36f) / w, (ph - 36f) / h); dw = w * k; dh = h * k
             } else {
                 val k = min(1f, 1440f / max(w, h)).let { if (max(w, h) * it < 400f) 400f / max(w, h) else it }

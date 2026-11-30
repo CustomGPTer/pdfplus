@@ -131,40 +131,50 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
 // ---------------- OCR ----------------
 
 object Ocr {
-    private suspend fun recognise(bmp: android.graphics.Bitmap): List<Triple<String, android.graphics.Rect, Unit>> =
+    val scripts = listOf("Latin", "Chinese", "Devanagari", "Japanese", "Korean")
+
+    private fun client(script: String) = when (script) {
+        "Chinese" -> TextRecognition.getClient(com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions.Builder().build())
+        "Devanagari" -> TextRecognition.getClient(com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions.Builder().build())
+        "Japanese" -> TextRecognition.getClient(com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions.Builder().build())
+        "Korean" -> TextRecognition.getClient(com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions.Builder().build())
+        else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    private suspend fun recognise(client: com.google.mlkit.vision.text.TextRecognizer, bmp: android.graphics.Bitmap): List<Pair<String, android.graphics.Rect>> =
         suspendCancellableCoroutine { cont ->
-            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             client.process(InputImage.fromBitmap(bmp, 0))
                 .addOnSuccessListener { text ->
-                    val out = ArrayList<Triple<String, android.graphics.Rect, Unit>>()
-                    for (b in text.textBlocks) for (l in b.lines) l.boundingBox?.let { out.add(Triple(l.text, it, Unit)) }
-                    client.close(); if (cont.isActive) cont.resume(out)
-                }
-                .addOnFailureListener { client.close(); if (cont.isActive) cont.resume(emptyList()) }
+                    val lines = text.textBlocks.flatMap { block -> block.lines.mapNotNull { line -> line.boundingBox?.let { line.text to it } } }
+                    if (cont.isActive) cont.resume(lines)
+                }.addOnFailureListener { if (cont.isActive) cont.resumeWith(Result.failure(it)) }
         }
 
-    /** Adds a hidden text layer to pages that have no text. Returns the number of pages recognised. */
-    suspend fun makeSearchable(input: String, out: String, progress: (Int, Int) -> Unit): Int = withContext(MuBg) {
+    suspend fun makeSearchable(input: String, out: String, progress: (Int, Int) -> Unit, script: String = "Latin", range: String = ""): Int = withContext(MuBg) {
         val reader = PdfDoc.open(input)
-        val pdf = PdfTools.openPdf(input)
-        val font = Font("Helvetica")
-        var done = 0
         try {
-            val fo = pdf.addSimpleFont(font, 0)
-            for (i in 0 until reader.pageCount) {
-                progress(i, reader.pageCount)
-                if (reader.pageText(i).trim().length > 20) continue
-                reader.measureMore(i, 1)
-                val s = reader.sizes[i]
-                val scale = (2200f / max(s[0], s[1])).coerceIn(1f, 4f)
-                val bmp = reader.render(i, scale, 0, 0, (s[0] * scale).toInt(), (s[1] * scale).toInt(), false)
-                val lines = recognise(bmp).map { (t, r, _) -> PdfTools.OcrLine(t, r.left / scale + s[2], r.top / scale + s[3], r.width() / scale, r.height() / scale) }
-                bmp.recycle()
-                if (lines.isNotEmpty()) { PdfTools.addTextLayer(pdf, i, lines, font, fo); done++ }
-            }
-            pdf.save(out, "garbage=2,compress")
-        } finally { font.destroy(); pdf.destroy(); reader.close() }
-        done
+            val selected = uk.jj.pdfplus.pdf.PageSelection.parse(range, reader.pageCount)
+            val pdf = PdfTools.openPdf(input)
+            try {
+                val recognizer = client(script)
+                try {
+                    var done = 0
+                    for ((k, i) in selected.withIndex()) {
+                        progress(k, selected.size)
+                        if (reader.pageText(i).isNotBlank()) continue
+                        reader.measureMore(i, 1)
+                        val s = reader.sizes[i]
+                        val scale = minOf(4f, 2200f / max(s[0], s[1]))
+                        val bmp = reader.render(i, scale, 0, 0, maxOf(1, (s[0] * scale).toInt()), maxOf(1, (s[1] * scale).toInt()), false)
+                        val lines = try { recognise(recognizer, bmp).map { (t, r) -> PdfTools.OcrLine(t, r.left / scale + s[2], r.top / scale + s[3], r.width() / scale, r.height() / scale) } } finally { bmp.recycle() }
+                        if (lines.isNotEmpty()) { PdfTools.unicodeTextLayer(pdf, i, lines); done++ }
+                    }
+                    progress(selected.size, selected.size)
+                    pdf.save(out, "garbage=2,compress,encrypt=keep")
+                    done
+                } finally { recognizer.close() }
+            } finally { pdf.destroy() }
+        } finally { reader.close() }
     }
 }
 
