@@ -31,9 +31,10 @@ object PdfTools {
     private const val FONT_KEY = "PdfPlusF1"
     private const val GS_KEY = "PdfPlusGS"
 
-    fun openPdf(path: String, password: String? = null): PDFDocument {
+    fun openPdf(path: String, password: String? = null, permission: Int = Document.PERMISSION_EDIT): PDFDocument {
         val d = Document.openDocument(path)
         if (d.needsPassword() && (password == null || !d.authenticatePassword(password))) { d.destroy(); throw NeedsPassword() }
+        if (!d.hasPermission(permission)) { d.destroy(); error("The document owner restricted this action") }
         return d.asPDF() ?: run { d.destroy(); throw IllegalArgumentException("Not a PDF file") }
     }
 
@@ -63,7 +64,7 @@ object PdfTools {
         try {
             inputs.forEachIndexed { n, p ->
                 progress(n, inputs.size)
-                val src = openPdf(p)
+                val src = openPdf(p, permission = Document.PERMISSION_ASSEMBLE)
                 try { for (i in 0 until src.countPages()) dst.graftPage(-1, src, i) } finally { src.destroy() }
             }
             dst.save(out, SAVE)
@@ -72,7 +73,7 @@ object PdfTools {
 
     /** Copies the listed pages (0-based, in the order given) into a new file. */
     fun extract(input: String, pages: List<Int>, out: String, password: String? = null) {
-        val src = openPdf(input, password)
+        val src = openPdf(input, password, Document.PERMISSION_ASSEMBLE)
         val dst = PDFDocument()
         try {
             for (i in pages) if (i in 0 until src.countPages()) dst.graftPage(-1, src, i)
@@ -432,6 +433,7 @@ object PdfTools {
         val d = PdfDoc.open(input)
         val out = ArrayList<File>()
         try {
+            require(d.copyAllowed) { "This PDF restricts copying" }
             val list = pages ?: (0 until d.pageCount).toList()
             list.forEachIndexed { k, i ->
                 progress(k, list.size)
@@ -520,6 +522,7 @@ object PdfTools {
     fun toText(input: String, out: String, password: String? = null) {
         val d = PdfDoc.open(input, password)
         try {
+            require(d.copyAllowed) { "This PDF restricts copying" }
             File(out).bufferedWriter().use { w ->
                 for (i in 0 until d.pageCount) { w.write(d.pageText(i)); w.write("\n\u000C\n") }
             }

@@ -16,6 +16,8 @@ import android.print.PrintManager
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uk.jj.pdfplus.App
 import uk.jj.pdfplus.data.Library
 import java.io.File
@@ -50,18 +52,59 @@ fun Context.openWith(f: File, mime: String) {
 
 fun Context.openUrl(url: String) { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
 
-fun Context.printPdf(f: File) {
+fun Context.printPdf(f: File, password: String?, count: Int) {
     val pm = getSystemService(Context.PRINT_SERVICE) as PrintManager
     pm.print(f.name, object : PrintDocumentAdapter() {
+        private var layout: PrintAttributes? = null
         override fun onLayout(old: PrintAttributes?, new: PrintAttributes?, signal: CancellationSignal?, cb: LayoutResultCallback, extras: Bundle?) {
             if (signal?.isCanceled == true) { cb.onLayoutCancelled(); return }
-            cb.onLayoutFinished(PrintDocumentInfo.Builder(f.name).setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT).build(), true)
+            layout = new
+            cb.onLayoutFinished(PrintDocumentInfo.Builder(f.name).setPageCount(count).setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT).build(), old != new)
         }
         override fun onWrite(pages: Array<out PageRange>?, dest: ParcelFileDescriptor, signal: CancellationSignal?, cb: WriteResultCallback) {
-            try {
-                FileInputStream(f).use { i -> FileOutputStream(dest.fileDescriptor).use { o -> i.copyTo(o) } }
-                cb.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
-            } catch (e: Exception) { cb.onWriteFailed(e.message) }
+            val attrs = layout ?: return cb.onWriteFailed("Choose paper and printer settings first")
+            val selected = (0 until count).filter { i -> pages == null || pages.any { i in it.start..it.end } }
+            if (selected.isEmpty()) return cb.onWriteFailed("Choose at least one page")
+            App.instance.scope.launch {
+                val result = runCatching {
+                    withContext(uk.jj.pdfplus.MuBg) {
+                        val source = uk.jj.pdfplus.pdf.PdfDoc.open(f.path, password)
+                        try {
+                            check(source.printAllowed && source.pageCount == count) { "The document changed. Start printing again." }
+                            android.print.pdf.PrintedPdfDocument(this@printPdf, attrs).use { output ->
+                                for (index in selected) {
+                                    signal?.throwIfCanceled()
+                                    source.measureMore(index, 1)
+                                    val size = source.sizes[index]
+                                    val page = output.startPage(index)
+                                    try {
+                                        val box = android.graphics.RectF(0f, 0f, output.pageContentRect.width().toFloat(), output.pageContentRect.height().toFloat())
+                                        val fit = minOf(box.width() / size[0], box.height() / size[1])
+                                        val width = size[0] * fit
+                                        val height = size[1] * fit
+                                        val preferredDpi = attrs.resolution?.horizontalDpi ?: 300
+                                        val dpi = preferredDpi.coerceIn(72, if (source.highQualityPrintAllowed) 300 else 150)
+                                        val scale = minOf(fit * dpi / 72f, 3200f / maxOf(size[0], size[1]))
+                                        val image = source.render(index, scale, 0, 0, maxOf(1, (size[0] * scale).toInt()), maxOf(1, (size[1] * scale).toInt()), false)
+                                        try {
+                                            val left = (box.width() - width) / 2f
+                                            val top = (box.height() - height) / 2f
+                                            val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                                            if (attrs.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME) paint.colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix().apply { setSaturation(0f) })
+                                            page.canvas.drawBitmap(image, null, android.graphics.RectF(left, top, left + width, top + height), paint)
+                                        } finally { image.recycle() }
+                                    } finally { output.finishPage(page) }
+                                }
+                                signal?.throwIfCanceled()
+                                FileOutputStream(dest.fileDescriptor).use { output.writeTo(it) }
+                            }
+                        } finally { source.close() }
+                    }
+                }
+                if (signal?.isCanceled == true) cb.onWriteCancelled()
+                else if (result.isFailure) cb.onWriteFailed(result.exceptionOrNull()?.message ?: "Print failed")
+                else cb.onWriteFinished(selected.map { PageRange(it, it) }.toTypedArray())
+            }
         }
     }, null)
 }

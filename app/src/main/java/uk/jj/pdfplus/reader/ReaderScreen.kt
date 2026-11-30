@@ -124,7 +124,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
 
     s.onExternalLink = { url -> ctx.openUrl(url) }
     LaunchedEffect(s.toast) { s.toast?.let { ctx.toast(it); s.toast = null } }
-    DisposableEffect(s) { onDispose { if (speaker.session === s) speaker.stop() } }
+    DisposableEffect(s) { onDispose { if (speaker.session === s) speaker.stop(); if (s.doc != null) s.savePosition() } }
 
     BackHandler {
         when {
@@ -165,13 +165,13 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                                 item("Notes and markups") { panel = Panel.ANNOTS }
                                 item("Pages") { panel = Panel.PAGES }
                                 item("Layers") { panel = Panel.LAYERS }
-                                if (App.prefs.aiEnabled) item("Ask AI") { panel = Panel.AI }
+                                if (App.prefs.aiEnabled) item("Ask AI", s.doc?.copyAllowed == true) { panel = Panel.AI }
                                 HorizontalDivider()
                                 item("Save", s.unsaved) { s.save { ctx.toast("Saved") } }
                                 item("Save a copy") { copyDialog(s, false) { ok, f -> ctx.toast(if (ok) "Copy saved to Documents/PDF+/${f.name}" else "Could not save the copy") } }
                                 item("Save a flattened copy") { copyDialog(s, true) { ok, f -> ctx.toast(if (ok) "Flattened copy saved to Documents/PDF+/${f.name}" else "Could not save the copy") } }
                                 item("Share") { s.save { ctx.shareFiles(listOf(File(s.path))) } }
-                                item("Print") { s.save { ctx.printPdf(File(s.path)) } }
+                                item("Print", s.doc?.printAllowed == true) { s.save { s.printFrom(ctx) } }
                                 item("Properties") { panel = Panel.PROPERTIES }
                                 item("Close this tab") { Reader.closeTab(s); if (Reader.current == null) onBack() }
                             }
@@ -195,7 +195,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
             val ann = s.selectedAnnot
             when {
                 sel != null && s.tool == RTool.NONE -> ActionBar {
-                    Act("Copy") { scope.launch { ctx.copyText(s.selectionText()); s.view?.clearSelection(); ctx.toast("Copied") } }
+                    if (s.doc?.copyAllowed == true) Act("Copy") { scope.launch { ctx.copyText(s.selectionText()); s.view?.clearSelection(); ctx.toast("Copied") } }
                     Act("Highlight") { s.markupSelection(PDFAnnotation.TYPE_HIGHLIGHT) }
                     Act("Underline") { s.markupSelection(PDFAnnotation.TYPE_UNDERLINE) }
                     Act("Strike") { s.markupSelection(PDFAnnotation.TYPE_STRIKE_OUT) }
@@ -397,9 +397,7 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
                 LaunchedEffect(d) {
                     info = s.read { doc ->
                         val w = doc.rawWidget(d.w.page, d.w.index)
-                        val changed = runCatching { w?.incrementalChangesSinceSigning() }.getOrNull()
-                        "This box holds a digital signature." + when (changed) { true -> "\n\nThe document has been changed since it was signed."; false -> "\n\nThe document has not been changed since it was signed."; else -> "" } +
-                            "\n\nPDF+ does not check who issued the signer's certificate, so treat the name as unverified."
+                        w?.let { uk.jj.pdfplus.sign.SignatureCheck.report(it) } ?: "The signature could not be read."
                     } ?: "This box holds a digital signature."
                 }
                 ConfirmDialog("Signed", info, "Close", close) {}

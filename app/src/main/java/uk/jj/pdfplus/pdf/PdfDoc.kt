@@ -111,6 +111,11 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     }
 
     val isPdf: Boolean get() = pdf != null
+    val copyAllowed = doc.hasPermission(Document.PERMISSION_COPY)
+    val printAllowed = doc.hasPermission(Document.PERMISSION_PRINT)
+    val highQualityPrintAllowed = doc.hasPermission(Document.PERMISSION_PRINT_HQ)
+    val formAllowed = doc.hasPermission(Document.PERMISSION_FORM)
+    val editAllowed = doc.hasPermission(Document.PERMISSION_EDIT)
     val hasChanges: Boolean get() = pendingSave || pdf?.hasUnsavedChanges() == true
     val canUndo: Boolean get() = pdf?.canUndo() == true
     val canRedo: Boolean get() = pdf?.canRedo() == true
@@ -302,6 +307,13 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
 
     private inline fun <T> op(name: String, block: (PDFDocument) -> T): T? {
         val p = pdf ?: return null
+        val permission = when (name) {
+            "Fill field", "Tick", "Choose" -> Document.PERMISSION_FORM
+            "Arrange pages", "Insert page", "Insert pages", "Rotate pages" -> Document.PERMISSION_ASSEMBLE
+            "Crop pages", "Properties", "Redact", "Edit text", "Remove picture", "Add signature field", "Add text field", "Add tick box" -> Document.PERMISSION_EDIT
+            else -> Document.PERMISSION_ANNOTATE
+        }
+        check(doc.hasPermission(permission)) { "The document owner restricted this action" }
         var began = false
         return try {
             p.beginOperation(name); began = true
@@ -624,7 +636,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         val dest = File(target).canonicalFile
         val same = dest == File(path).canonicalFile
         if (hasChanges) pendingSave = true
-        val safeOptions = if (requiresFullSave) "garbage=4,compress" else options
+        val safeOptions = (if (requiresFullSave) "garbage=4,compress" else options) + ",encrypt=keep"
         val tmp = File.createTempFile("pdfplus-", ".saving.pdf", dest.parentFile)
         try {
             p.save(tmp.absolutePath, safeOptions)
