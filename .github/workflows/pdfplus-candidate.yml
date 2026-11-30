@@ -52,9 +52,16 @@ jobs:
           target: google_apis
           disable-animations: true
           script: |
+            adb install -r app/build/outputs/apk/debug/app-debug.apk
             adb shell am start -W -n uk.jj.pdfplus/.MainActivity
-            sleep 4
+            sleep 7
+            adb shell uiautomator dump /sdcard/pdfplus-ui.xml
+            adb pull /sdcard/pdfplus-ui.xml pdfplus-home.xml
+            python3 -c "import xml.etree.ElementTree as E; assert any(n.get('text') == 'Open PDF' for n in E.parse('pdfplus-home.xml').iter('node'))"
             adb exec-out screencap -p > pdfplus-home.png
+            python3 -c "import re,subprocess,xml.etree.ElementTree as E; n=next(n for n in E.parse('pdfplus-home.xml').iter('node') if 'Tools' in [n.get('text'),n.get('content-desc')]); a,b,c,d=map(int,re.findall(r'\d+',n.get('bounds'))); subprocess.run(['adb','shell','input','tap',str((a+c)//2),str((b+d)//2)],check=True)"
+            sleep 2
+            adb exec-out screencap -p > pdfplus-tools.png
             bash gradlew :app:connectedDebugAndroidTest
       - uses: actions/upload-artifact@v4
         if: always()
@@ -63,5 +70,7 @@ jobs:
           path: |
             app/build/outputs/androidTest-results/connected/
             pdfplus-home.png
+            pdfplus-home.xml
+            pdfplus-tools.png
           if-no-files-found: ignore
           retention-days: 3

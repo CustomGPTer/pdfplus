@@ -65,7 +65,7 @@ object PdfTools {
             inputs.forEachIndexed { n, p ->
                 progress(n, inputs.size)
                 val src = openPdf(p, permission = Document.PERMISSION_ASSEMBLE)
-                try { for (i in 0 until src.countPages()) dst.graftPage(-1, src, i) } finally { src.destroy() }
+                try { for (i in 0 until src.countPages()) { uk.jj.pdfplus.ui.ToolJobs.checkpoint(); dst.graftPage(-1, src, i) } } finally { src.destroy() }
             }
             dst.save(out, SAVE)
         } finally { dst.destroy() }
@@ -94,7 +94,7 @@ object PdfTools {
                 val end = min(n, start + max(1, every))
                 val dst = PDFDocument()
                 try {
-                    for (i in start until end) dst.graftPage(-1, src, i)
+                    for (i in start until end) { uk.jj.pdfplus.ui.ToolJobs.checkpoint(); dst.graftPage(-1, src, i) }
                     val f = uk.jj.pdfplus.data.Library.uniqueFile(outDir, "$baseName - part $part.pdf")
                     dst.save(f.absolutePath, SAVE); out.add(f)
                 } finally { dst.destroy() }
@@ -236,6 +236,7 @@ object PdfTools {
             val fo = doc.addSimpleFont(font, 0)
             val n = doc.countPages()
             for (i in 0 until n) {
+                uk.jj.pdfplus.ui.ToolJobs.checkpoint()
                 if (skipFirst && i == 0) continue
                 val label = format.replace("{n}", (start + i - if (skipFirst) 1 else 0).toString()).replace("{total}", (n - if (skipFirst) 1 else 0).toString())
                 stampEdge(doc, i, fo, font, label, size, position, floatArrayOf(0.2f, 0.2f, 0.2f))
@@ -271,6 +272,7 @@ object PdfTools {
             val fo = doc.addSimpleFont(font, 0)
             val n = doc.countPages()
             for (i in 0 until n) {
+                uk.jj.pdfplus.ui.ToolJobs.checkpoint()
                 fun fill(s: String) = s.replace("{n}", (i + 1).toString()).replace("{total}", n.toString())
                 stampEdge(doc, i, fo, font, fill(header), size, 3, floatArrayOf(0.25f, 0.25f, 0.25f))
                 stampEdge(doc, i, fo, font, fill(footer), size, 0, floatArrayOf(0.25f, 0.25f, 0.25f))
@@ -287,6 +289,7 @@ object PdfTools {
             val w = textWidth(font, text, size)
             val a = Math.toRadians(angle.toDouble())
             for (i in 0 until doc.countPages()) {
+                uk.jj.pdfplus.ui.ToolJobs.checkpoint()
                 val pg = doc.loadPage(i); val b = pg.bounds; pg.destroy()
                 val cx = (b.x0 + b.x1) / 2f; val cy = (b.y0 + b.y1) / 2f
                 val x = cx - (cos(a) * w / 2).toFloat() - (sin(a) * size * 0.35).toFloat()
@@ -615,6 +618,7 @@ object PdfTools {
             val w = DocumentWriter(out, "pdf", "compress")
             try {
                 for (i in 0 until d.countPages()) {
+                    uk.jj.pdfplus.ui.ToolJobs.checkpoint()
                     val p = d.loadPage(i)
                     val dev = w.beginPage(p.bounds)
                     p.run(dev, Matrix.Identity(), null)
@@ -629,7 +633,7 @@ object PdfTools {
         try {
             require(d.copyAllowed) { "This PDF restricts copying" }
             File(out).bufferedWriter().use { w ->
-                for (i in 0 until d.pageCount) { w.write(d.pageText(i)); w.write("\n\u000C\n") }
+                for (i in 0 until d.pageCount) { uk.jj.pdfplus.ui.ToolJobs.checkpoint(); w.write(d.pageText(i)); w.write("\n\u000C\n") }
             }
         } finally { d.close() }
     }
