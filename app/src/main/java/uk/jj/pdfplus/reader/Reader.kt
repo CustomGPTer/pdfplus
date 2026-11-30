@@ -25,6 +25,7 @@ import uk.jj.pdfplus.pdf.NeedsPassword
 import uk.jj.pdfplus.pdf.PdfDoc
 import uk.jj.pdfplus.pdf.TextLineInfo
 import uk.jj.pdfplus.pdf.WidgetInfo
+import uk.jj.pdfplus.ui.printPdf
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -112,6 +113,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     private var searchJob: Job? = null
     private var password: String? = null
     private var startPage = 0
+    private var savedViewport: FloatArray? = null
 
     fun open(pw: String? = null, atPage: Int = -1) {
         loading = true; error = null
@@ -127,6 +129,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
                 doc = d; pageCount = d.pageCount
                 startPage = (if (atPage >= 0) atPage else file?.lastPage ?: 0).coerceIn(0, maxOf(0, d.pageCount - 1))
                 page = startPage
+                savedViewport = if (atPage < 0) App.prefs.str("viewport:$path").split('|').mapNotNull(String::toFloatOrNull).toFloatArray().takeIf { it.size == 4 && it[0].toInt() == startPage } else null
                 if (file != null) {
                     if (file.viewMode >= 0) viewMode = file.viewMode
                     if (file.colourMode.isNotEmpty()) colourMode = file.colourMode
@@ -151,7 +154,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         val d = doc ?: return
         v.mode = viewMode
         applyColours()
-        if (v.doc !== d) v.setDocument(d, page)
+        if (v.doc !== d) { v.setDocument(d, page); savedViewport?.takeIf { it[0].toInt() == page }?.let { v.restoreViewport(it) } }
         applyTool()
     }
 
@@ -261,10 +264,15 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
 
     fun savePosition() {
         val p = page; val z = view?.zoom ?: 1f
+        view?.viewport()?.let { savedViewport = it; App.prefs.set("viewport:$path", it.joinToString("|")) }
         scope.launch(Dispatchers.IO) { App.db.savePosition(path, p, z) }
     }
 
     fun goTo(p: Int) { view?.scrollToPage(p.coerceIn(0, maxOf(0, pageCount - 1))) }
+
+    fun printFrom(context: android.content.Context) {
+        if (doc?.printAllowed == true) context.printPdf(File(path), password, pageCount)
+    }
 
     // ---- search ----
 
@@ -361,6 +369,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     }
 
     suspend fun selectionText(): String {
+        if (doc?.copyAllowed != true) return ""
         val s = selection ?: return ""
         return read { it.selectionText(s.page, s.a[0], s.a[1], s.b[0], s.b[1]) }.orEmpty()
     }
@@ -446,6 +455,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     override fun onAnnotResized(a: AnnotInfo, rect: RectF) = edit(a.page) { it.resizeAnnot(a.page, a.index, rect) }
 
     override fun onWidget(w: WidgetInfo) {
+        if ((w.kind != "signature" || !w.signed) && (w.readOnly || doc?.formAllowed != true)) { toast = "This field is read-only."; return }
         when (w.kind) {
             "text" -> dialog = RDialog.FieldText(w)
             "check", "radio" -> edit(w.page) { it.toggleWidget(w.page, w.index) }

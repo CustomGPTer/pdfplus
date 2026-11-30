@@ -92,6 +92,26 @@ class PdfView(context: Context, private val scope: CoroutineScope) : View(contex
         private set
     private var sx = 0f
     private var sy = 0f
+    private var pendingViewport: FloatArray? = null
+
+    fun viewport(): FloatArray? {
+        val r = rects.getOrNull(currentPage) ?: return null
+        if (r.width() <= 0 || r.height() <= 0 || width <= 0 || height <= 0) return null
+        val px = ((width / 2f - offX()) / zoom - r.left) / r.width()
+        val py = ((height / 2f - offY()) / zoom - r.top) / r.height()
+        return floatArrayOf(currentPage.toFloat(), zoom, px, py)
+    }
+
+    fun restoreViewport(values: FloatArray) {
+        if (values.size != 4 || values.any { !it.isFinite() }) return
+        val r = rects.getOrNull(values[0].toInt())
+        if (r == null || width <= 0 || height <= 0) { pendingViewport = values; return }
+        pendingViewport = null
+        zoom = values[1].coerceIn(1f, maxZoom)
+        sx = (r.left + r.width() * values[2]) * zoom - width / 2f
+        sy = (r.top + r.height() * values[3]) * zoom - height / 2f
+        clampScroll(); updateVisible(); invalidate(); schedulePatch()
+    }
     var currentPage = 0
         private set
 
@@ -227,7 +247,7 @@ class PdfView(context: Context, private val scope: CoroutineScope) : View(contex
     // ---------- Layout ----------
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        if (w != oldw || h != oldh) { clearBitmaps(); relayout(true) }
+        if (w != oldw || h != oldh) { clearBitmaps(); relayout(true); pendingViewport?.let { restoreViewport(it) } }
     }
 
     private fun relayout(keepPlace: Boolean) {

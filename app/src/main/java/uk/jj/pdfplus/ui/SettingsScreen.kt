@@ -76,6 +76,10 @@ fun SettingsTab(onAuthenticate: (String, () -> Unit) -> Unit, onUpdate: (Updates
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var idTick by remember { mutableIntStateOf(0) }
     var pendingP12 by remember { mutableStateOf<ByteArray?>(null) }
+    var backupUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+    val createBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri -> if (uri != null) { backupUri = uri; dialog = "exportBackup" } }
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) { backupUri = uri; dialog = "restoreBackup" } }
     val pickP12 = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { ctx.readBytes(it) }?.let { pendingP12 = it; dialog = "importId" } }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -97,6 +101,9 @@ fun SettingsTab(onAuthenticate: (String, () -> Unit) -> Unit, onUpdate: (Updates
         Line("Search index", "Rebuild after large library changes, or clear the stored text and pause indexing.", "Manage") { dialog = "index" }
 
         DriveSettings()
+        SectionTitle("Encrypted backup")
+        Line("Back up library settings", "Save preferences, bookmarks, tags, favourites and reading positions for documents outside the private folder.", "Back up") { createBackup.launch("PDFPlus-library.pdbak") }
+        Line("Restore a backup", "Restores settings and merges bookmarks for matching files already in your library.", "Restore") { openBackup.launch(arrayOf("*/*")) }
 
         SectionTitle("Security")
         Toggle("Lock PDF+", "Ask for your fingerprint, face or phone PIN when the app opens.", p.appLock) { on ->
@@ -146,7 +153,32 @@ fun SettingsTab(onAuthenticate: (String, () -> Unit) -> Unit, onUpdate: (Updates
     }
 
     val close = { dialog = "" }
+    if (backupBusy) BusyDialog("Processing encrypted backup", null)
     when (dialog) {
+        "exportBackup", "restoreBackup" -> {
+            val write = dialog == "exportBackup"
+            val password = remember(dialog) { Field("Backup password", password = true) }
+            val confirm = remember(dialog) { Field("Confirm password", password = true) }
+            FormDialog(if (write) "Encrypt backup" else "Restore backup", if (write) listOf(password, confirm) else listOf(password),
+                if (write) "Save" else "Restore", onDismiss = close) {
+                val uri = backupUri
+                if (password.value.isEmpty() || (write && (password.value.length < 8 || password.value != confirm.value))) ctx.toast("Enter a matching password of at least eight characters for a new backup.")
+                else if (uri != null) {
+                    val secret = password.value.toCharArray(); password.value = ""; confirm.value = ""; backupUri = null; close(); backupBusy = true
+                    scope.launch {
+                        val message = try { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            if (write) {
+                                val bytes = uk.jj.pdfplus.data.LibraryBackup.export(secret)
+                                checkNotNull(ctx.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+                                "Encrypted backup saved."
+                            } else checkNotNull(ctx.contentResolver.openInputStream(uri)).use { uk.jj.pdfplus.data.LibraryBackup.restore(it, secret) }
+                        } } catch (e: Exception) { "Backup operation failed. Check the password, file and available storage." }
+                        finally { secret.fill(' '); backupBusy = false }
+                        Library.changed(); ctx.toast(message)
+                    }
+                }
+            }
+        }
         "index" -> ChoiceDialog("Manage search index", listOf("Rebuild from documents", "Clear index and pause"), -1, close) { Library.resetIndex(it == 0) }
         "author" -> { val f = remember { Field("Name", p.author) }; FormDialog("Your name on notes", listOf(f), "Save", onDismiss = close) { p.author = f.value.trim(); close() } }
         "excluded" -> {
