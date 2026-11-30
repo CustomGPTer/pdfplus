@@ -75,7 +75,7 @@ private enum class T(val title: String, val about: String, val section: String) 
     PDF2TXT("PDF to plain text", "Save just the words as a text file.", "Convert"),
 }
 
-private class Result(val files: List<File>, val message: String, val mime: String = "application/pdf")
+private typealias Result = ToolResult
 
 @Composable
 fun ToolsTab() {
@@ -83,20 +83,13 @@ fun ToolsTab() {
     val scope = rememberCoroutineScope()
     var picking by remember { mutableStateOf<T?>(null) }
     var params by remember { mutableStateOf<Pair<T, List<PdfFile>>?>(null) }
-    var busy by remember { mutableStateOf<String?>(null) }
-    var progress by remember { mutableFloatStateOf(0f) }
-    var result by remember { mutableStateOf<Result?>(null) }
+    val busy = ToolJobs.busy
+    val progress = ToolJobs.progress
     var createBlank by remember { mutableStateOf(false) }
     val out = remember { App.outputDir() }
 
     fun run(label: String, work: suspend ((Int, Int) -> Unit) -> Result) {
-        busy = label; progress = 0f
-        scope.launch {
-            val r = runCatching { work { a, b -> progress = if (b > 0) a.toFloat() / b else 0f } }
-            busy = null
-            r.onSuccess { res -> res.files.filter { it.name.endsWith(".pdf", true) }.forEach { Library.register(it) }; result = res }
-                .onFailure { e -> ctx.toast(if (e is NeedsPassword) "That PDF is locked. Use \"Remove a password\" first." else "That did not work: ${e.message ?: "unknown error"}") }
-        }
+        ToolJobs.run(label, work)
     }
     fun named(f: PdfFile, suffix: String, ext: String = "pdf") = Library.uniqueFile(out, f.name.removeSuffix(".pdf") + " ($suffix).$ext")
 
@@ -105,14 +98,17 @@ fun ToolsTab() {
         val completed = mutableListOf<File>()
         val failures = mutableListOf<String>()
         for ((index, input) in files.withIndex()) {
+            ToolJobs.checkpoint()
             val tmp = File.createTempFile("pdfplus-export-", ".part", out)
             try {
                 work(input, tmp)
+                ToolJobs.checkpoint()
                 check(tmp.length() > 0) { "Empty output" }
                 val target = named(input, suffix, ext)
                 java.nio.file.Files.move(tmp.toPath(), target.toPath())
                 completed.add(target)
-            } catch (e: Exception) {
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (e: Exception) {
                 failures.add("${input.name} — ${e.message ?: "could not process file"}")
             } finally { tmp.delete() }
             progress(index + 1, files.size)
@@ -329,14 +325,14 @@ fun ToolsTab() {
         }
     }
 
-    busy?.let { BusyDialog(it, progress) }
-    result?.let { r ->
-        AlertDialog(onDismissRequest = { result = null }, title = { Text("Done") },
+    busy?.let { BusyDialog(it, progress, ToolJobs::requestCancel) }
+    ToolJobs.result?.let { r ->
+        AlertDialog(onDismissRequest = { ToolJobs.result = null }, title = { Text("Operation result") },
             text = { Text(r.message + if (r.files.size == 1) "\n\nSaved as Documents/PDF+/${r.files[0].name}" else "") },
             confirmButton = {
-                if (r.files.isEmpty()) TextButton(onClick = { result = null }) { Text("OK") }
-                else TextButton(onClick = { result = null; val f = r.files.first(); if (f.name.endsWith(".pdf", true)) Reader.open(f.absolutePath) else ctx.openWith(f, r.mime) }) { Text("Open") }
+                if (r.files.isEmpty()) TextButton(onClick = { ToolJobs.result = null }) { Text("OK") }
+                else TextButton(onClick = { ToolJobs.result = null; val f = r.files.first(); if (f.name.endsWith(".pdf", true)) Reader.open(f.absolutePath) else ctx.openWith(f, r.mime) }) { Text("Open") }
             },
-            dismissButton = { if (r.files.isNotEmpty()) Row { TextButton(onClick = { ctx.shareFiles(r.files, r.mime) }) { Text("Share") }; TextButton(onClick = { result = null }) { Text("Close") } } })
+            dismissButton = { if (r.files.isNotEmpty()) Row { TextButton(onClick = { ctx.shareFiles(r.files, r.mime) }) { Text("Share") }; TextButton(onClick = { ToolJobs.result = null }) { Text("Close") } } })
     }
 }

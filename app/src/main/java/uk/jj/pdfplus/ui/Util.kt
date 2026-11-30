@@ -71,7 +71,8 @@ fun Context.printPdf(f: File, password: String?, count: Int) {
                         val source = uk.jj.pdfplus.pdf.PdfDoc.open(f.path, password)
                         try {
                             check(source.printAllowed && source.pageCount == count) { "The document changed. Start printing again." }
-                            android.print.pdf.PrintedPdfDocument(this@printPdf, attrs).use { output ->
+                            val output = android.print.pdf.PrintedPdfDocument(this@printPdf, attrs)
+                            try {
                                 for (index in selected) {
                                     signal?.throwIfCanceled()
                                     source.measureMore(index, 1)
@@ -97,7 +98,7 @@ fun Context.printPdf(f: File, password: String?, count: Int) {
                                 }
                                 signal?.throwIfCanceled()
                                 FileOutputStream(dest.fileDescriptor).use { output.writeTo(it) }
-                            }
+                            } finally { output.close() }
                         } finally { source.close() }
                     }
                 }

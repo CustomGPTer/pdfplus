@@ -459,6 +459,11 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
                 }
             }
         }
+        RDialog.Recover -> AlertDialog(onDismissRequest = {},
+            title = { Text("Recover unsaved edits?") },
+            text = { Text("A recovery draft was saved for this version of the document.") },
+            confirmButton = { TextButton(onClick = { s.recoverEdits() }) { Text("Recover edits") } },
+            dismissButton = { TextButton(onClick = { s.discardRecovery(); close() }) { Text("Discard draft") } })
         RDialog.UnsavedClose -> AlertDialog(
             onDismissRequest = close,
             title = { Text("Save changes before closing?") },

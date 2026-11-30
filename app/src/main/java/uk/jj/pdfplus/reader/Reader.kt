@@ -19,6 +19,7 @@ import uk.jj.pdfplus.Mu
 import uk.jj.pdfplus.data.Library
 import uk.jj.pdfplus.pdf.AnnotInfo
 import uk.jj.pdfplus.pdf.Editor
+import uk.jj.pdfplus.pdf.EditRecovery
 import uk.jj.pdfplus.pdf.ImageHit
 import uk.jj.pdfplus.pdf.LinkInfo
 import uk.jj.pdfplus.pdf.NeedsPassword
@@ -60,6 +61,7 @@ sealed class RDialog {
     class CertSign(val page: Int, val rect: RectF, val existing: Int = -1) : RDialog()
     class Message(val title: String, val text: String) : RDialog()
     object UnsavedClose : RDialog()
+    object Recover : RDialog()
 }
 
 class Selection(val page: Int, val quads: List<FloatArray>, val a: FloatArray, val b: FloatArray)
@@ -114,6 +116,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     private var password: String? = null
     private var startPage = 0
     private var savedViewport: FloatArray? = null
+    private var recoveryFile: File? = null
+    private var recoveryJob: Job? = null
 
     fun open(pw: String? = null, atPage: Int = -1) {
         loading = true; error = null
@@ -137,7 +141,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
                 App.prefs.str("scale:$path").split('|').let { if (it.size == 2) { it[0].toFloatOrNull()?.let { v -> unitsPerPoint = v; unit = it[1] } } }
                 withContext(Dispatchers.IO) { App.db.markOpened(path); if (file?.pages != d.pageCount) App.db.setPages(path, d.pageCount) }
                 Library.changed()
-                loading = false; dialog = null
+                recoveryFile = EditRecovery.fileFor(path)
+                loading = false; dialog = if (recoveryFile?.isFile == true) RDialog.Recover else null
                 view?.let { attach(it) }
             } catch (e: NeedsPassword) {
                 loading = false; dialog = RDialog.Password(pw != null)
@@ -216,7 +221,26 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         if (structure) { withContext(Mu) { d.structureChanged() }; pageCount = d.pageCount }
         view?.refresh(page, structure)
         changeTick++
+        recoveryJob?.cancel()
+        val journal = recoveryFile
+        if (unsaved && journal != null) recoveryJob = scope.launch {
+            kotlinx.coroutines.delay(500)
+            val recorded = withContext(Mu) { runCatching { if (doc === d && d.hasChanges) EditRecovery.record(d, journal) }.isSuccess }
+            if (!recorded) toast = "Could not save a recovery draft. Save your work manually."
+        } else if (!unsaved) journal?.delete()
     }
+
+    fun recoverEdits() {
+        val journal = recoveryFile ?: return
+        val d = doc ?: return
+        scope.launch {
+            val recovered = withContext(Mu) { runCatching { d.recoverEdits(journal) }.isSuccess }
+            if (recovered) { dialog = null; afterChange(structure = true); toast = "Edits recovered. Review and save your PDF." }
+            else dialog = RDialog.Message("Recovery unavailable", "This draft does not match the current document revision.")
+        }
+    }
+
+    fun discardRecovery() { recoveryJob?.cancel(); recoveryFile?.delete() }
 
     fun undo() = edit(structure = true) { it.undo() }
     fun redo() = edit(structure = true) { it.redo() }
@@ -230,6 +254,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
             if (ok) {
                 unsaved = false
                 if (result.getOrDefault(false)) {
+                    discardRecovery()
+                    recoveryFile = EditRecovery.fileFor(path)
                     withContext(Dispatchers.IO) { val f = File(path); App.db.refreshAfterSave(path, f.length(), f.lastModified(), d.pageCount) }
                     Library.changed(); Library.startIndexing()
                 }
@@ -496,7 +522,7 @@ object Reader {
             if (changed && !discard) {
                 if (App.prefs.autoSave) s.save(then = finish)
                 else { current = s; s.dialog = RDialog.UnsavedClose }
-            } else finish()
+            } else { if (discard) s.discardRecovery(); finish() }
         }
     }
 
