@@ -76,6 +76,7 @@ private enum class T(val title: String, val about: String, val section: String) 
 }
 
 private typealias Result = ToolResult
+private val out get() = ToolJobs.outputDirectory
 
 @Composable
 fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
@@ -86,7 +87,12 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     val busy = ToolJobs.busy
     val progress = ToolJobs.progress
     var createBlank by remember { mutableStateOf(false) }
-    val out = remember { App.outputDir() }
+    var scanOptions by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var paper by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("A4") }
+    var colour by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("Colour") }
+    var dpi by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(200) }
+    var quality by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(85) }
+    var scanScript by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("Latin") }
 
     fun run(label: String, work: suspend ((Int, Int) -> Unit) -> Result) {
         ToolJobs.run(label, work)
@@ -119,20 +125,38 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     }
 
     val scanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
-        val pdf = GmsDocumentScanningResult.fromActivityResultIntent(res.data)?.pdf ?: return@rememberLauncherForActivityResult
-        run("Saving your scan") { p ->
-            val raw = ctx.importUri(pdf.uri, App.workFile("scan").also { it.deleteRecursively() }, "pdf") ?: throw RuntimeException("the scan could not be read")
-            val target = Library.uniqueFile(out, "Scan " + SimpleDateFormat("yyyy-MM-dd HHmm", Locale.UK).format(Date()) + ".pdf")
-            val n = runCatching { Ocr.makeSearchable(raw.absolutePath, target.absolutePath, p) }.getOrDefault(-1)
-            if (n < 0 || !target.exists()) raw.copyTo(target, overwrite = true)
-            Result(listOf(target), "Scan saved" + if (n > 0) " and made searchable." else ".")
+        val pages = GmsDocumentScanningResult.fromActivityResultIntent(res.data)?.pages.orEmpty()
+        if (pages.isEmpty()) return@rememberLauncherForActivityResult
+        run("Saving your scan") { progress ->
+            val dir = java.nio.file.Files.createTempDirectory(App.instance.cacheDir.toPath(), "scan-").toFile()
+            try {
+                val images = withContext(kotlinx.coroutines.Dispatchers.IO) { pages.map { page ->
+                    ToolJobs.checkpoint()
+                    ctx.importUri(page.imageUri, dir, "jpg") ?: error("A scanned page could not be read")
+                } }
+                val raw = File(dir, "scan.pdf")
+                withContext(MuBg) { PdfTools.imagesToPdf(images.map { it.path }, raw.path, paper != "Image size", quality, paper, dpi, colour, progress) }
+                val target = Library.uniqueFile(out, "Scan " + SimpleDateFormat("yyyy-MM-dd HHmm", Locale.UK).format(Date()) + ".pdf")
+                val message = if (scanScript == "Off") {
+                    raw.copyTo(target)
+                    "Scan saved."
+                } else try {
+                    val count = Ocr.makeSearchable(raw.path, target.path, progress, scanScript)
+                    "Scan saved. Text recognised on $count of ${pages.size} pages."
+                } catch (stop: kotlinx.coroutines.CancellationException) { throw stop }
+                catch (error: Exception) {
+                    raw.copyTo(target, overwrite = true)
+                    "Scan saved. OCR could not finish: ${error.message ?: "recognition failed"}."
+                }
+                Result(listOf(target), message)
+            } finally { dir.deleteRecursively() }
         }
     }
     val pickImages = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         run("Building PDF") { p ->
             val dir = App.workFile("images").also { it.deleteRecursively() }
-            val files = uris.mapNotNull { ctx.importUri(it, dir, "jpg") }
+            val files = withContext(kotlinx.coroutines.Dispatchers.IO) { uris.map { ctx.importUri(it, dir, "jpg") ?: error("A selected picture could not be read") } }
             val target = Library.uniqueFile(out, "Pictures " + SimpleDateFormat("yyyy-MM-dd HHmm", Locale.UK).format(Date()) + ".pdf")
             withContext(MuBg) { PdfTools.imagesToPdf(files.map { it.absolutePath }, target.absolutePath, true, progress = p) }
             Result(listOf(target), "${files.size} picture(s) saved as one PDF.")
@@ -141,7 +165,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     val pickAny = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         run("Converting to PDF") {
-            val src = ctx.importUri(uri, App.workFile("convert").also { it.deleteRecursively() }) ?: throw RuntimeException("the file could not be read")
+            val src = withContext(kotlinx.coroutines.Dispatchers.IO) { ctx.importUri(uri, App.workFile("convert").also { it.deleteRecursively() }) } ?: throw RuntimeException("the file could not be read")
             val target = Library.uniqueFile(out, src.name.substringBeforeLast('.') + ".pdf")
             withContext(MuBg) { PdfTools.anyToPdf(src.absolutePath, target.absolutePath) }
             Result(listOf(target), "Converted to PDF.")
@@ -151,19 +175,31 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     fun start(t: T) {
         when (t) {
             T.BLANK -> createBlank = true
-            T.SCAN -> {
-                val opts = GmsDocumentScannerOptions.Builder().setGalleryImportAllowed(true).setPageLimit(60)
-                    .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_PDF).setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL).build()
-                GmsDocumentScanning.getClient(opts).getStartScanIntent(ctx as Activity)
-                    .addOnSuccessListener { scanLauncher.launch(IntentSenderRequest.Builder(it).build()) }
-                    .addOnFailureListener { ctx.toast("The scanner could not start. It needs Google Play services and may be downloading on first use; try again in a minute.") }
-            }
+            T.SCAN -> scanOptions = true
             T.IMG2PDF -> pickImages.launch("image/*")
             T.ANY2PDF -> pickAny.launch(arrayOf("*/*"))
             else -> picking = t
         }
     }
 
+    if (scanOptions) FormDialog("Scan settings", emptyList(), "Open scanner", onDismiss = { scanOptions = false }, extra = {
+        @Composable fun options(label: String, values: List<String>, selected: String, choose: (String) -> Unit) {
+            Text(label, style = MaterialTheme.typography.labelLarge)
+            Row(Modifier.horizontalScroll(rememberScrollState())) { values.forEach { FilterChip(it == selected, { choose(it) }, { Text(it) }) } }
+        }
+        options("Paper", listOf("A4", "A3", "Letter", "Image size"), paper) { paper = it }
+        options("Colour", listOf("Colour", "Greyscale", "Black and white"), colour) { colour = it }
+        options("Resolution limit (dpi)", listOf("150", "200", "300"), dpi.toString()) { dpi = it.toInt() }
+        options("Image quality (%)", listOf("65", "85", "100"), quality.toString()) { quality = it.toInt() }
+        options("Searchable text", listOf("Off") + Ocr.scripts, scanScript) { scanScript = it }
+    }) {
+        scanOptions = false
+                val opts = GmsDocumentScannerOptions.Builder().setGalleryImportAllowed(true).setPageLimit(60)
+                    .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG).setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL).build()
+                GmsDocumentScanning.getClient(opts).getStartScanIntent(ctx as Activity)
+                    .addOnSuccessListener { scanLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+                    .addOnFailureListener { ctx.toast("The scanner could not start. It needs Google Play services and may be downloading on first use; try again in a minute.") }
+    }
     var editShortcut by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(shortcut) {
         if (shortcut == "EDIT") editShortcut = true else T.entries.firstOrNull { it.name == shortcut }?.let { start(it) }
@@ -231,11 +267,6 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                 T.MERGE -> if (files.size < 2) ctx.toast("Pick at least two PDFs to merge.") else run("Merging") { p ->
                     val target = named(f, "merged"); withContext(MuBg) { PdfTools.merge(files.map { it.path }, target.absolutePath, p) }; Result(listOf(target), "${files.size} PDFs merged.")
                 }
-                T.OCR -> run("Reading the pages") { p ->
-                    val target = named(f, "searchable"); val n = Ocr.makeSearchable(f.path, target.absolutePath, p)
-                    if (n == 0) { target.delete(); throw RuntimeException("every page already has text, so there was nothing to read") }
-                    Result(listOf(target), "$n page(s) made searchable.")
-                }
                 T.FLATTEN -> run("Flattening") { val target = named(f, "flattened"); withContext(MuBg) { PdfTools.flatten(f.path, target.absolutePath) }; Result(listOf(target), "Flattened copy saved.") }
                 T.PDF2DOCX -> run("Converting to Word") { p -> batch(files, "text", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", p) { input, target -> Office.toDocx(input.path, target.path) } }
                 T.PDF2XLSX -> run("Converting to Excel") { p -> batch(files, "tables", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", p) { input, target -> Office.toXlsx(input.path, target.path) } }
@@ -249,6 +280,23 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
         val f = files.first()
         val close = { params = null }
         when (t) {
+            T.OCR -> {
+                val range = remember { Field("Pages (blank for all)", "") }
+                var script by remember { mutableStateOf("Latin") }
+                FormDialog("Make searchable", listOf(range), "Recognise", "Select the writing system and pages, for example 1, 3-5. Existing text is retained.", onDismiss = close, extra = {
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        for (item in Ocr.scripts) FilterChip(script == item, { script = item }, { Text(item) })
+                    }
+                }) {
+                    close()
+                    run("Recognising $script text") { progress ->
+                        val target = named(f, "searchable")
+                        val count = Ocr.makeSearchable(f.path, target.path, progress, script, range.value)
+                        if (count == 0) { target.delete(); Result(emptyList(), "No new text found on the selected pages.") }
+                        else Result(listOf(target), "$count pages made searchable.")
+                    }
+                }
+            }
             T.SPLIT -> {
                 val n = remember { Field("Pages in each file", "1", number = true) }
                 FormDialog("Split", listOf(n), "Split", "${f.name} has ${f.pages} pages.", onDismiss = close) {

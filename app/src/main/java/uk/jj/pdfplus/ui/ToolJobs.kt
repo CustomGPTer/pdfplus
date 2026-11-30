@@ -28,6 +28,8 @@ internal object ToolJobs {
     var progress by mutableFloatStateOf(0f)
         private set
     var result by mutableStateOf<ToolResult?>(null)
+    private var staging: File? = null
+    val outputDirectory: File get() = checkNotNull(staging)
     private val cancel = AtomicBoolean(false)
     fun requestCancel() { cancel.set(true) }
     fun checkpoint() { if (cancel.get()) throw CancellationException("Operation cancelled") }
@@ -40,15 +42,37 @@ internal object ToolJobs {
         runCatching { app.startForegroundService(service) }
         app.scope.launch {
             try {
+                val root = App.outputDir()
+                val stage = java.nio.file.Files.createTempDirectory(root.toPath(), ".pdfplus-job-").toFile()
+                staging = stage
+                File(stage, ".pdfplus-incomplete").createNewFile()
                 val output = work { done, total ->
                     checkpoint()
                     progress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
                 }
-                output.files.filter { it.extension.equals("pdf", true) }.forEach { Library.register(it) }
-                result = output
-            } catch (_: CancellationException) { result = ToolResult(emptyList(), "Operation stopped. Completed files are available in the output folder.") }
+                checkpoint()
+                val published = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val transferred = mutableMapOf<File, File>()
+                    val files = mutableListOf<File>()
+                    for (entry in output.files) {
+                        val relative = entry.relativeTo(stage)
+                        check(!relative.path.startsWith(".."))
+                        val top = File(stage, relative.path.substringBefore(File.separatorChar))
+                        val destination = transferred.getOrPut(top) {
+                            check(entry.isFile) { "The output file is missing" }
+                            val target = Library.uniqueFile(root, top.name)
+                            java.nio.file.Files.move(top.toPath(), target.toPath())
+                            target
+                        }
+                        files.add(if (entry == top) destination else File(destination, entry.relativeTo(top).path))
+                    }
+                    files
+                }
+                published.filter { it.extension.equals("pdf", true) }.forEach { Library.register(it) }
+                result = ToolResult(published, output.message, output.mime)
+            } catch (_: CancellationException) { result = ToolResult(emptyList(), "Operation cancelled before export.") }
             catch (e: Exception) { result = ToolResult(emptyList(), if (e is NeedsPassword) "This PDF needs a password. Open an authorised copy first." else e.message ?: "Could not finish the operation.") }
-            finally { busy = null; app.stopService(service) }
+            finally { val directory = staging; staging = null; kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { directory?.deleteRecursively() }; busy = null; app.stopService(service) }
         }
     }
 }
