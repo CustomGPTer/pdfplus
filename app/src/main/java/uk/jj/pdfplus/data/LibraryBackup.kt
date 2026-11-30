@@ -13,16 +13,20 @@ internal object LibraryBackup {
             .put("view", p.viewMode).put("colour", p.colourMode).put("ttsRate", p.ttsRate.toDouble())
         val db = App.db
         val documents = JSONArray()
+        val collections = db.collections()
+        val collectionNames = collections.associate { it.id to it.name }
         val bookmarks = db.allBookmarks().groupBy { it.path }
         db.everyFile().filter { it.source != "private" }.forEach { file ->
-            if (file.favourite || file.tags.isNotBlank() || file.lastOpened > 0 || bookmarks.containsKey(file.path)) {
+            val inCollections = db.collectionsOf(file.path).mapNotNull(collectionNames::get)
+            if (inCollections.isNotEmpty() || file.favourite || file.tags.isNotBlank() || file.lastOpened > 0 || bookmarks.containsKey(file.path)) {
                 val marks = JSONArray()
                 bookmarks[file.path].orEmpty().forEach { marks.put(JSONObject().put("page", it.page).put("label", it.label)) }
                 documents.put(JSONObject().put("path", file.path).put("size", file.size).put("name", file.name)
+                    .put("collections", JSONArray(inCollections)).put("opened", file.lastOpened).put("viewMode", file.viewMode).put("colourMode", file.colourMode)
                     .put("fav", file.favourite).put("tags", file.tags).put("page", file.lastPage).put("zoom", file.zoom.toDouble()).put("marks", marks))
             }
         }
-        val plain = JSONObject().put("version", 1).put("settings", settings).put("documents", documents).toString().toByteArray()
+        val plain = JSONObject().put("version", 1).put("settings", settings).put("collections", JSONArray(collectionNames.values.toList())).put("documents", documents).toString().toByteArray()
         return try { BackupCipher.encrypt(plain, password) } finally { plain.fill(0); password.fill(' ') }
     }
 
@@ -48,11 +52,21 @@ internal object LibraryBackup {
         val sql = db.writableDatabase
         sql.beginTransaction()
         try {
+            val collections = db.collections().associate { it.name to it.id }.toMutableMap()
+            val groupNames = root.optJSONArray("collections") ?: JSONArray()
+            for (i in 0 until groupNames.length()) {
+                val title = groupNames.getString(i)
+                if (title.isNotBlank()) collections.getOrPut(title) { db.addCollection(title) }
+            }
             for (i in 0 until docs.length()) {
                 val record = docs.getJSONObject(i)
                 val name = record.getString("name")
                 val size = record.getLong("size")
                 val file = paths[record.getString("path")]?.takeIf { it.size == size && it.name == name } ?: portable[name to size]?.singleOrNull() ?: continue
+                val groups = record.optJSONArray("collections") ?: JSONArray()
+                for (j in 0 until groups.length()) collections[groups.getString(j)]?.let { db.setInCollection(it, file.path, true) }
+                if (record.has("opened")) db.setOpened(file.path, record.getLong("opened"))
+                if (record.has("viewMode")) db.saveViewPrefs(file.path, record.optString("colourMode"), record.getInt("viewMode"))
                 db.setFavourite(file.path, record.getBoolean("fav"))
                 db.setTags(file.path, record.getString("tags").split(',').filter(String::isNotBlank))
                 db.savePosition(file.path, record.getInt("page").coerceIn(0, maxOf(0, file.pages - 1)), record.getDouble("zoom").toFloat().coerceIn(1f, 16f))

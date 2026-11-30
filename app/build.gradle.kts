@@ -8,7 +8,21 @@ plugins {
 
 val signingProps = Properties().apply {
     val f = rootProject.file("signing.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    } else {
+        val privateFile = rootProject.file("pdfplus-keystore-passwords.txt")
+        val key = rootProject.file("pdfplus-release.jks")
+        if (key.isFile && privateFile.isFile) {
+            val values = privateFile.readLines().filter { ':' in it }.associate {
+                it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim()
+            }
+            setProperty("storeFile", key.name)
+            setProperty("keyAlias", values.getValue("key alias"))
+            setProperty("storePassword", values.getValue("keystore password"))
+            setProperty("keyPassword", values.getValue("key password"))
+        }
+    }
 }
 
 android {

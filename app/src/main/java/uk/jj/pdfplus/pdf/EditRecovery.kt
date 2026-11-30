@@ -12,16 +12,16 @@ internal object EditRecovery {
         val source = File(path)
         val data = "${source.canonicalPath}\u0000${source.length()}\u0000${source.lastModified()}"
         val id = MessageDigest.getInstance("SHA-256").digest(data.toByteArray()).joinToString("") { "%02x".format(it) }
-        return File(File(App.instance.noBackupFilesDir, "edit-recovery").apply { mkdirs() }, "$id.journal")
+        return File(File(App.instance.noBackupFilesDir, "edit-recovery").apply { mkdirs() }, "$id.draft.pdf")
     }
     fun fileFor(path: String) = journal(path)
     fun record(d: PdfDoc, target: File) {
         val pdf = d.pdf ?: return
-        val tmp = File.createTempFile("edit-", ".partial", target.parentFile)
-        try {
-            pdf.saveJournal(tmp.path)
-            java.io.RandomAccessFile(tmp, "rw").use { it.fd.sync() }
-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally { tmp.delete() }
+        // Keep object numbers and the reader's undo history. Use a complete private draft
+        // so recovery can reopen it independently after process death.
+        if (pdf.countSignatures() != 0) {
+            // For signed documents the byte ranges of the existing signatures must survive.
+            d.writeRecoveryCopy(target, signed = true)
+        } else d.writeRecoveryCopy(target, signed = false)
     }
 }

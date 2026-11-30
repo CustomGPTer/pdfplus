@@ -239,7 +239,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         recoveryJob?.cancel()
         val journal = recoveryFile
         if (unsaved && journal != null) recoveryJob = scope.launch {
-            kotlinx.coroutines.delay(500)
+            kotlinx.coroutines.delay(1500)
             val recorded = withContext(Mu) { runCatching { if (doc === d && d.hasChanges) EditRecovery.record(d, journal) }.isSuccess }
             if (!recorded) toast = "Could not save a recovery draft. Save your work manually."
         } else if (!unsaved) journal?.delete()
@@ -286,7 +286,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         scope.launch {
             val ok = withContext(Mu) {
                 runCatching {
-                    if (flatten) { val tmp = App.workFile("flatten.pdf"); d.saveAs(tmp.absolutePath); uk.jj.pdfplus.pdf.PdfTools.flatten(tmp.absolutePath, target.absolutePath); tmp.delete() }
+                    if (flatten) { val tmp = File.createTempFile("flatten-", ".pdf", App.instance.cacheDir); try { d.saveAs(tmp.path); uk.jj.pdfplus.pdf.PdfTools.flatten(tmp.path, target.path, password) } finally { tmp.delete() } }
                     else d.saveAs(target.absolutePath)
                     true
                 }.getOrDefault(false)

@@ -81,6 +81,49 @@ class DocumentDeviceTest {
         assertFalse(marked.readText(Charsets.ISO_8859_1).contains("/Prev "))
     }
 
+    @Test fun recoveryPreservesDraftAndOriginalSeparately() {
+        val original = blank()
+        val initial = original.readBytes()
+        val draft = File(work, "recovery.pdf")
+        read(original) { pdf ->
+            pdf.addFreeText(0, RectF(20f, 20f, 200f, 80f), "Recovery note", 14f, android.graphics.Color.BLACK)
+            pdf.writeRecoveryCopy(draft, false)
+            assertTrue(pdf.hasChanges)
+        }
+        assertArrayEquals(initial, original.readBytes())
+        read(original) { pdf ->
+            pdf.recoverEdits(draft)
+            assertTrue(pdf.annots(0).any { it.contents == "Recovery note" })
+            pdf.save()
+        }
+        read(original) { assertTrue(it.annots(0).any { a -> a.contents == "Recovery note" }) }
+    }
+
+    @Test fun unicodeWatermarkAndIndependentPageCopy() {
+        val original = blank()
+        val output = File(work, "unicode.pdf")
+        PdfTools.watermark(original.path, output.path, "Résumé 東京", 36f, 1f, 0f, android.graphics.Color.BLACK)
+        read(output) { pdf ->
+            assertTrue(pdf.pageText(0).contains("Résumé"))
+            assertTrue(pdf.pageText(0).contains("東京"))
+            PageOps.duplicate(pdf, listOf(0))
+            pdf.structureChanged()
+            assertEquals(3, pdf.pageCount)
+            pdf.save()
+        }
+        read(output) { assertEquals(3, it.pageCount) }
+    }
+
+    @Test fun compareFindsChangedPageOnly() {
+        val original = blank(1)
+        val other = File(work, "other.pdf")
+        PdfTools.headerFooter(original.path, other.path, "Changed", "", 18f)
+        val report = File(work, "changes.pdf")
+        assertEquals(0, RevisionDiff.compare(original.path, original.path, report) { _, _ -> })
+        assertEquals(1, RevisionDiff.compare(original.path, other.path, report) { _, _ -> })
+        read(report) { assertEquals(1, it.pageCount) }
+    }
+
     @Test fun viewIntentSurvivesActivityRecreation() {
         val file = blank()
         val intent = Intent(App.instance, MainActivity::class.java).setAction(Intent.ACTION_VIEW)
