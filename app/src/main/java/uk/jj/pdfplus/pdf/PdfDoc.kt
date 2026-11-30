@@ -619,11 +619,18 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Called after an operation that changes page count or geometry. */
     fun structureChanged() { dropCaches(); initSizes() }
 
+    fun recoverEdits(journal: File) {
+        checkNotNull(pdf).loadJournal(journal.path)
+        requiresFullSave = true
+        pendingSave = true
+        structureChanged()
+    }
+
     /** Writes changes back to the file the document was opened from. */
     fun save() {
         val p = pdf ?: return
         if (!hasChanges) return
-        if (!requiresFullSave && !pendingSave && p.canBeSavedIncrementally()) {
+        if (!requiresFullSave && !pendingSave && p.countSignatures() > 0 && p.canBeSavedIncrementally()) {
             p.save(path, "incremental")
         } else {
             saveAs(path)

@@ -27,7 +27,7 @@ internal object SignatureCheck {
                 val parser = CMSSignedDataParser(JcaDigestCalculatorProviderBuilder().build(), CMSTypedStream(stream), signature)
                 return try {
                     parser.signedContent.drain()
-                    val certificates = parser.certificates.getMatches(null)
+                    val certificates = parser.certificates.getMatches(null).filterIsInstance<X509CertificateHolder>()
                     val signers = parser.signerInfos.signers
                     val matches = signers.isNotEmpty() && signers.all { signer ->
                         val cert = certificates.singleOrNull { signer.sid.match(it) }
