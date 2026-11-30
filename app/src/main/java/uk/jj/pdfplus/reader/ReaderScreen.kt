@@ -94,7 +94,7 @@ import uk.jj.pdfplus.ui.SWATCHES
 import uk.jj.pdfplus.ui.copyText
 import uk.jj.pdfplus.ui.openUrl
 import uk.jj.pdfplus.ui.printPdf
-import uk.jj.pdfplus.ui.readBytes
+import uk.jj.pdfplus.ui.stampImage
 import uk.jj.pdfplus.ui.shareFiles
 import uk.jj.pdfplus.ui.toast
 import java.io.File
@@ -125,13 +125,14 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     val night = s.colourMode == "night"
 
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        val bytes = uri?.let { ctx.readBytes(it) } ?: return@rememberLauncherForActivityResult
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
-        if (o.outWidth <= 0) { ctx.toast("That picture could not be read."); return@rememberLauncherForActivityResult }
-        s.pendingImage = bytes; s.pendingImageAspect = o.outWidth.toFloat() / o.outHeight; s.pendingLabel = ""
-        if (s.tool != RTool.IMAGE) s.pickTool(RTool.IMAGE)
-        ctx.toast("Tap the page where the picture should go.")
+        if (uri != null) scope.launch {
+            val image = runCatching { ctx.stampImage(uri) }.getOrNull()
+            if (image == null) { ctx.toast("That picture could not be read."); return@launch }
+            s.pendingImage = image.first; s.pendingImageAspect = image.second; s.pendingLabel = ""
+            if (s.tool != RTool.IMAGE) s.pickTool(RTool.IMAGE)
+            ctx.toast("Tap the page where the picture should go.")
+        }
+
     }
 
     s.onExternalLink = { url -> ctx.openUrl(url) }
@@ -158,7 +159,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         s.error?.let { Text(it, Modifier.align(Alignment.Center).padding(32.dp), color = MaterialTheme.colorScheme.error) }
 
         // ---- top ----
-        AnimatedVisibility(s.barsVisible || searching, Modifier.align(Alignment.TopCenter)) {
+        androidx.compose.animation.AnimatedVisibility(s.barsVisible || searching, Modifier.align(Alignment.TopCenter)) {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer, shadowElevation = 3.dp) {
                 Column(Modifier.statusBarsPadding()) {
                     if (searching) SearchBar(s) { searching = false; s.search("") } else Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
