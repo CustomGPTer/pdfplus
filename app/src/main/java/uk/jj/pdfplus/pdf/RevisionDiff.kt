@@ -23,6 +23,7 @@ object RevisionDiff {
     }
 
     private fun compareOpened(a: PdfDoc, b: PdfDoc, out: File, progress: (Int, Int) -> Unit): Int {
+        require(a.copyAllowed && b.copyAllowed) { "This PDF restricts copying pages into a report" }
         val report = PDFDocument()
         val tmp = File.createTempFile("compare-", ".part", out.parentFile)
         var changed = 0

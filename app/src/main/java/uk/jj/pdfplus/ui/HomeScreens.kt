@@ -212,7 +212,7 @@ fun SearchResults(query: String) {
 fun SectionTitle(t: String) = Text(t, Modifier.padding(start = 16.dp, top = 14.dp, bottom = 4.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
 
 @Composable
-fun HomeTab(needsAccess: Boolean, onGrant: () -> Unit, onUnlockPrivate: (() -> Unit) -> Unit) {
+fun HomeTab(needsAccess: Boolean, onGrant: () -> Unit, onTool: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val actions = remember { FileActions(ctx, scope) }
@@ -228,6 +228,11 @@ fun HomeTab(needsAccess: Boolean, onGrant: () -> Unit, onUnlockPrivate: (() -> U
     }
     Column(Modifier.fillMaxSize()) {
         Button(onClick = { openPdf.launch(arrayOf("application/pdf")) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) { Text("Open PDF") }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+            TextButton(onClick = { onTool("SCAN") }) { Text("Scan") }
+            TextButton(onClick = { onTool("EDIT") }) { Text("Edit PDF") }
+            TextButton(onClick = { onTool("ANY2PDF") }) { Text("Convert to PDF") }
+        }
         SearchField(query, { query = it }, "Search names and inside documents")
         if (Library.scanning.value) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (query.length >= 2) { SearchResults(query); return@Column }

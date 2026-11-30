@@ -54,7 +54,7 @@ sealed class RDialog {
     class FieldText(val w: WidgetInfo) : RDialog()
     class FieldChoice(val w: WidgetInfo) : RDialog()
     class SignatureField(val w: WidgetInfo) : RDialog()
-    class Calibrate(val points: Float) : RDialog()
+    class Calibrate(val page: Int, val points: Float) : RDialog()
     class EditLine(val line: TextLineInfo) : RDialog()
     class Picture(val hit: ImageHit) : RDialog()
     class StampPick(val page: Int, val x: Float, val y: Float) : RDialog()
@@ -68,6 +68,7 @@ class Selection(val page: Int, val quads: List<FloatArray>, val a: FloatArray, v
 
 /** One open document (a tab). Holds the engine handle, the page view and everything the toolbars change. */
 class Session(val path: String, private val scope: CoroutineScope) : PdfViewListener {
+    var startEditing = false
     val name: String get() = File(path).name
     val isPrivate: Boolean get() = runCatching { File(path).canonicalPath.startsWith(App.privateDir().canonicalPath + File.separator) }.getOrDefault(true)
     var doc by mutableStateOf<PdfDoc?>(null)
@@ -102,8 +103,12 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     var pendingLabel = ""
 
     // measuring
-    var unitsPerPoint by mutableFloatStateOf(25.4f / 72f)
-    var unit by mutableStateOf("mm")
+    private fun pageScale(p: Int): Pair<Float, String> {
+        val saved = App.prefs.str("scale:$path:page:$p", App.prefs.str("scale:$path"))
+        return (saved.substringBefore('|').toFloatOrNull() ?: (25.4f / 72f)) to saved.substringAfter('|', "mm")
+    }
+    val unitsPerPoint get() = pageScale(page).first
+    val unit get() = pageScale(page).second
 
     // search
     var searchQuery by mutableStateOf("")
@@ -138,16 +143,26 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
                     if (file.viewMode >= 0) viewMode = file.viewMode
                     if (file.colourMode.isNotEmpty()) colourMode = file.colourMode
                 }
-                App.prefs.str("scale:$path").split('|').let { if (it.size == 2) { it[0].toFloatOrNull()?.let { v -> unitsPerPoint = v; unit = it[1] } } }
                 withContext(Dispatchers.IO) { App.db.markOpened(path); if (file?.pages != d.pageCount) App.db.setPages(path, d.pageCount) }
                 Library.changed()
                 recoveryFile = EditRecovery.fileFor(path)
-                loading = false; dialog = if (recoveryFile?.isFile == true) RDialog.Recover else null
+                loading = false
+                dialog = when {
+                    recoveryFile?.isFile == true -> RDialog.Recover
+                    withContext(Mu) { d.pdf?.wasRepaired() == true } -> RDialog.Message("Recovered PDF", "PDF+ rebuilt the damaged file index. Use Save a copy to keep a repaired document.")
+                    else -> null
+                }
                 view?.let { attach(it) }
             } catch (e: NeedsPassword) {
                 loading = false; dialog = RDialog.Password(pw != null)
             } catch (e: Throwable) {
-                loading = false; error = "This file could not be opened. It may be damaged or not a PDF."
+                loading = false
+                error = when {
+                    !File(path).exists() -> "This file has moved or is no longer available."
+                    !File(path).canRead() -> "Access has changed. Open the PDF again from Files."
+                    File(path).length() == 0L -> "The file is empty. Download or export the PDF again."
+                    else -> "The PDF could not be opened or repaired. Try another copy of the original."
+                }
             }
         }
     }
@@ -343,12 +358,14 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
 
     // ---- measuring ----
 
-    fun fmt(points: Float): String = String.format(Locale.UK, if (unit == "m" || unit == "ft") "%.3f %s" else "%.1f %s", points * unitsPerPoint, unit)
-    fun fmtArea(sqPoints: Float): String = String.format(Locale.UK, "%.2f %s²", sqPoints * unitsPerPoint * unitsPerPoint, unit)
-
-    fun setScale(upp: Float, u: String) {
-        unitsPerPoint = upp; unit = u
-        App.prefs.set("scale:$path", "$upp|$u")
+    private fun fmt(points: Float, p: Int, area: Boolean = false): String {
+        val (factor, unit) = pageScale(p)
+        return if (area) String.format(Locale.UK, "%.2f %s²", points * factor * factor, unit)
+        else String.format(Locale.UK, "%.3f %s", points * factor, unit)
+    }
+    fun setScale(upp: Float, u: String, p: Int = page) {
+        require(upp.isFinite() && upp > 0)
+        App.prefs.set("scale:$path:page:$p", "$upp|$u")
     }
 
     fun finishPoints() {
@@ -364,10 +381,10 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
             for (i in 0 until n) { val j = (i + 1) % n; area += pts[i * 2] * pts[j * 2 + 1] - pts[j * 2] * pts[i * 2 + 1] }
             area = abs(area) / 2f
             len += hypot(pts[0] - pts[pts.size - 2], pts[1] - pts[pts.size - 1])
-            val label = "Area ${fmtArea(area)}, perimeter ${fmt(len)}"
+            val label = "Area ${fmt(area, p, true)}, perimeter ${fmt(len, p)}"
             edit(p) { it.addPoly(p, pts, true, shapeColor, 1.5f, label); it.addFreeText(p, labelRect(pts), label, 9f, shapeColor) }
         } else {
-            val label = "Length ${fmt(len)}"
+            val label = "Length ${fmt(len, p)}"
             edit(p) { it.addPoly(p, pts, false, shapeColor, 1.5f, label); it.addFreeText(p, labelRect(pts), label, 9f, shapeColor) }
         }
     }
@@ -447,8 +464,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         when (tool) {
             RTool.LINE -> edit(page) { it.addLine(page, ax, ay, bx, by, false, c, w) }
             RTool.ARROW -> edit(page) { it.addLine(page, ax, ay, bx, by, true, c, w) }
-            RTool.MEASURE -> { val label = fmt(hypot(bx - ax, by - ay)); edit(page) { it.addLine(page, ax, ay, bx, by, false, c, 1.2f, label) } }
-            RTool.CALIBRATE -> dialog = RDialog.Calibrate(hypot(bx - ax, by - ay))
+            RTool.MEASURE -> { val label = fmt(hypot(bx - ax, by - ay), page); edit(page) { it.addLine(page, ax, ay, bx, by, false, c, 1.2f, label) } }
+            RTool.CALIBRATE -> dialog = RDialog.Calibrate(page, hypot(bx - ax, by - ay))
             RTool.CALLOUT -> dialog = RDialog.TextBox(page, RectF(bx, by - 18f, bx + 170f, by + 18f), floatArrayOf(ax, ay))
             else -> {}
         }

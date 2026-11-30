@@ -319,25 +319,39 @@ object PdfTools {
 
     // ---------- Security ----------
 
-    /** permissions: print, copy, edit, annotate. Passwords must not contain commas. */
     fun protect(input: String, out: String, openPw: String, ownerPw: String, print: Boolean, copy: Boolean, edit: Boolean, annotate: Boolean, password: String? = null) {
-        var perm = 0xFFFFF0C0.toInt()
-        if (print) perm = perm or 4 or 2048
-        if (edit) perm = perm or 8 or 1024
-        if (copy) perm = perm or 16 or 512
-        if (annotate) perm = perm or 32 or 256
+        require(openPw.isNotEmpty() || ownerPw.isNotEmpty()) { "Enter a password" }
+        require(listOf(openPw, ownerPw).all { it.toByteArray(Charsets.UTF_8).size <= 127 }) { "PDF passwords are limited to 127 UTF-8 bytes" }
         val owner = ownerPw.ifEmpty { openPw }
-        val doc = openPdf(input, password)
-        try {
-            val sb = StringBuilder("garbage=2,compress,encrypt=aes-256,permissions=$perm,owner-password=$owner")
-            if (openPw.isNotEmpty()) sb.append(",user-password=$openPw")
-            doc.save(out, sb.toString())
-        } finally { doc.destroy() }
+        val policy = com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission().apply {
+            setCanPrint(print)
+            setCanPrintFaithful(print)
+            setCanExtractContent(copy)
+            setCanExtractForAccessibility(true)
+            setCanModify(edit)
+            setCanAssembleDocument(edit)
+            setCanModifyAnnotations(annotate)
+            setCanFillInForm(annotate)
+        }
+        val memory = com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(input), password.orEmpty(), memory).use { pdf ->
+            require(pdf.currentAccessPermission.isOwnerPermission) { "The owner password is required to change protection" }
+            pdf.protect(com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy(owner, openPw, policy).apply {
+                encryptionKeyLength = 256
+                isPreferAES = true
+            })
+            pdf.save(out)
+        }
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(out), openPw, memory).use { check(it.isEncrypted) }
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(out), owner, memory).use { check(it.currentAccessPermission.isOwnerPermission) }
     }
 
     fun unlock(input: String, password: String, out: String) {
-        val doc = openPdf(input, password)
-        try { doc.save(out, "garbage=2,compress,decrypt") } finally { doc.destroy() }
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(input), password, com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()).use { pdf ->
+            require(pdf.currentAccessPermission.isOwnerPermission) { "Enter the owner password to remove protection" }
+            pdf.isAllSecurityToBeRemoved = true
+            pdf.save(out)
+        }
     }
 
     fun flatten(input: String, out: String) {
@@ -506,6 +520,7 @@ object PdfTools {
     fun anyToPdf(input: String, out: String) {
         val d = Document.openDocument(input)
         try {
+            require(d.hasPermission(Document.PERMISSION_COPY)) { "This file restricts conversion" }
             if (d.isReflowable) d.layout(595f, 842f, 11f)
             val w = DocumentWriter(out, "pdf", "compress")
             try {
