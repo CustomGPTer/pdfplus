@@ -621,18 +621,53 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Called after an operation that changes page count or geometry. */
     fun structureChanged() { dropCaches(); initSizes() }
 
+    private var signedDraft: File? = null
+
+    fun writeRecoveryCopy(target: File, signed: Boolean) {
+        val p = checkNotNull(pdf)
+        val temporary = File.createTempFile("draft-", ".pdf", target.parentFile)
+        try {
+            val incremental = signed && !requiresFullSave && p.canBeSavedIncrementally()
+            if (incremental) (signedDraft ?: File(path)).copyTo(temporary, overwrite = true)
+            pendingSave = true
+            p.save(temporary.path, when { incremental -> "incremental"; requiresFullSave -> "garbage=4,compress,encrypt=keep"; else -> "compress,encrypt=keep" })
+            verifySaved(temporary, pageCount)
+            java.io.RandomAccessFile(temporary, "rw").use { it.fd.sync() }
+            Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            if (incremental) signedDraft = target
+        } finally { temporary.delete() }
+    }
+
+    private fun verifySaved(file: File, expected: Int) {
+        val opened = Document.openDocument(file.path)
+        try {
+            check(!opened.needsPassword() || password?.let { opened.authenticatePassword(it) } == true)
+            check(opened.countPages() == expected) { "Saved page count does not match" }
+        } finally { opened.destroy() }
+    }
+
     fun recoverEdits(journal: File) {
-        checkNotNull(pdf).loadJournal(journal.path)
-        requiresFullSave = true
+        val restored = Document.openDocument(journal.path)
+        try {
+            check(!restored.needsPassword() || password?.let { restored.authenticatePassword(it) } == true)
+            check(restored.isPDF && restored.countPages() > 0)
+        } catch (error: Throwable) { restored.destroy(); throw error }
+        dropCaches()
+        doc.destroy()
+        doc = restored
+        pdf = restored.asPDF()
+        requiresFullSave = pdf?.countSignatures() == 0
+        signedDraft = if (requiresFullSave) null else journal
         pendingSave = true
-        structureChanged()
+        initSizes()
+        pdf?.enableJournal()
     }
 
     /** Writes changes back to the file the document was opened from. */
     fun save() {
         val p = pdf ?: return
         if (!hasChanges) return
-        if (!requiresFullSave && !pendingSave && p.countSignatures() > 0 && p.canBeSavedIncrementally()) {
+        if (!requiresFullSave && p.countSignatures() > 0 && p.canBeSavedIncrementally()) {
             saveAs(path, "incremental")
         } else {
             saveAs(path)
@@ -648,7 +683,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         val safeOptions = (if (requiresFullSave) "garbage=4,compress" else options) + ",encrypt=keep"
         val tmp = File.createTempFile("pdfplus-", ".saving.pdf", dest.parentFile)
         try {
-            if (options == "incremental" && !requiresFullSave) File(path).copyTo(tmp, overwrite = true)
+            if (options == "incremental" && !requiresFullSave) (signedDraft ?: File(path)).copyTo(tmp, overwrite = true)
             p.save(tmp.absolutePath, safeOptions)
             check(tmp.length() > 0) { "The saved document was empty" }
             val verify = Document.openDocument(tmp.absolutePath)
@@ -664,6 +699,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
                 reopen()
                 requiresFullSave = false
                 pendingSave = false
+                signedDraft = null
             }
         } finally { tmp.delete() }
     }

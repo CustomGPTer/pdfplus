@@ -4,6 +4,10 @@ import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -215,9 +219,12 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
             item { SectionTitle(section) }
             items(T.entries.filter { it.section == section }) { t ->
                 Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), onClick = { start(t) }) {
-                  Column(Modifier.padding(16.dp)) {
+                  Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Icon(when (t.section) { "Protect" -> Icons.Default.Lock; "Convert" -> Icons.Default.Transform; "Pages" -> Icons.Default.Layers; "Improve" -> Icons.Default.Tune; else -> Icons.Default.NoteAdd }, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                    Column {
                     Text(t.title, style = MaterialTheme.typography.bodyLarge)
                     Text(t.about, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                   }
                 }
             }

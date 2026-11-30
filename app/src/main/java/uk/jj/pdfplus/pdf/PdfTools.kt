@@ -421,9 +421,9 @@ object PdfTools {
         }
     }
 
-    fun flatten(input: String, out: String) {
-        val doc = openPdf(input)
-        try { doc.bake(true, true); doc.save(out, SAVE) } finally { doc.destroy() }
+    fun flatten(input: String, out: String, password: String? = null) {
+        val doc = openPdf(input, password)
+        try { doc.bake(true, true); doc.save(out, "garbage=2,compress,encrypt=keep") } finally { doc.destroy() }
     }
 
     fun setMetadata(input: String, out: String, title: String, author: String, subject: String, keywords: String) {
