@@ -220,10 +220,22 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     }
 
     // Full-text index
-    fun indexPages(path: String, pages: List<Pair<Int, String>>) {
+    fun clearSearchIndex() {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            db.delete("pagetext", null, null)
+            db.execSQL("UPDATE files SET indexed=0")
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    fun indexPages(path: String, pages: List<Pair<Int, String>>, expectedMtime: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = file(path)
+            if (current == null || current.source != "phone" || current.mtime != expectedMtime) return
             db.delete("pagetext", "path=?", arrayOf(path))
             val st = db.compileStatement("INSERT INTO pagetext(path,page,body) VALUES(?,?,?)")
             for ((page, body) in pages) {

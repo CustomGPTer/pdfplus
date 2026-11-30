@@ -39,6 +39,23 @@ object PdfTools {
 
     private const val SAVE = "garbage=2,compress"
 
+    fun blank(out: File, width: Float, height: Float, pageCount: Int) {
+        require(pageCount in 1..500 && width > 0 && height > 0)
+        val document = PDFDocument()
+        val temporary = File.createTempFile("new-document-", ".part", out.parentFile)
+        try {
+            repeat(pageCount) {
+                val page = document.addPage(Rect(0f, 0f, width, height), 0, document.newDictionary(), "")
+                document.insertPage(-1, page)
+            }
+            document.save(temporary.absolutePath, SAVE)
+            java.nio.file.Files.move(temporary.toPath(), out.toPath())
+        } finally {
+            document.destroy()
+            temporary.delete()
+        }
+    }
+
     // ---------- Pages ----------
 
     fun merge(inputs: List<String>, out: String, progress: (Int, Int) -> Unit = { _, _ -> }) {
@@ -354,6 +371,13 @@ object PdfTools {
 
     /** level 0 = light, 1 = balanced, 2 = smallest. Returns bytes saved (may be negative: caller keeps the original then). */
     fun compress(input: String, out: String, level: Int, progress: (Int, Int) -> Unit = { _, _ -> }): Long {
+        if (level == 3) {
+            val doc = openPdf(input)
+            try {
+                doc.save(out, "garbage=4,compress,compress-fonts,compress-images")
+            } finally { doc.destroy() }
+            return File(input).length() - File(out).length()
+        }
         val quality = intArrayOf(82, 68, 50)[level]
         val maxDim = intArrayOf(2400, 1600, 1100)[level]
         val doc = openPdf(input)
@@ -366,7 +390,7 @@ object PdfTools {
                     val dict = obj.resolve()
                     if (!obj.isStream || dict.get("Subtype")?.asName() != "Image") return@runCatching
                     if (dict.get("ImageMask")?.asBoolean() == true) return@runCatching
-                    val mask = dict.get("Mask"); if (mask != null && mask.isArray) return@runCatching
+                    if (dict.get("SMask")?.let { !it.isNull } == true || dict.get("Mask")?.let { !it.isNull } == true) return@runCatching
                     val w = dict.get("Width").asInteger(); val h = dict.get("Height").asInteger()
                     val raw = obj.readRawStream()
                     if (raw.size < 20_000 || w < 64 || h < 64) return@runCatching

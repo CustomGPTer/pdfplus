@@ -42,6 +42,8 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     var session: Session? = null
     private var page = 0
     private var index = 0
+    private var chunkEnd = 0
+    private var chunkStart = 0
     private var paras: List<Para> = emptyList()
     private var stopped = true
 
@@ -53,7 +55,13 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     init {
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
-            override fun onDone(id: String?) { scope.launch { if (!stopped) { index++; speakCurrent() } } }
+            override fun onDone(id: String?) { scope.launch {
+                if (!stopped && id == "p$page-$index-$chunkStart") {
+                    chunkStart = chunkEnd
+                    if (chunkStart >= (paras.getOrNull(index)?.text?.length ?: 0)) { index++; chunkStart = 0 }
+                    speakCurrent()
+                }
+            } }
             @Deprecated("Deprecated in Java") override fun onError(id: String?) { scope.launch { speaking = false } }
         })
     }
@@ -80,7 +88,7 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     fun sample() { tts.speak("This is how this voice sounds when it reads your document.", TextToSpeech.QUEUE_FLUSH, null, "sample") }
 
     fun start(s: Session, fromPage: Int) {
-        session = s; page = fromPage; index = 0; stopped = false; speaking = true
+        session = s; page = fromPage; index = 0; chunkStart = 0; stopped = false; speaking = true
         scope.launch { loadPage(); speakCurrent() }
     }
 
@@ -102,13 +110,20 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
         val p = paras[index]
         s.view?.speakRect = page to RectF(p.rect)
         if (s.page != page) s.view?.scrollToPage(page, yPoints = p.rect.top)
-        tts.speak(p.text.take(3900), TextToSpeech.QUEUE_FLUSH, null, "p$page-$index")
+        val limit = minOf(3900, TextToSpeech.getMaxSpeechInputLength()).coerceAtLeast(2)
+        chunkEnd = (chunkStart + limit).coerceAtMost(p.text.length)
+        if (chunkEnd < p.text.length) {
+            val space = p.text.lastIndexOf(' ', chunkEnd - 1)
+            if (space > chunkStart) chunkEnd = space + 1
+            else if (Character.isHighSurrogate(p.text[chunkEnd - 1])) chunkEnd--
+        }
+        tts.speak(p.text.substring(chunkStart, chunkEnd), TextToSpeech.QUEUE_FLUSH, null, "p$page-$index-$chunkStart")
         speaking = true
     }
 
     fun pause() { stopped = true; speaking = false; tts.stop() }
     fun resume() { stopped = false; scope.launch { speakCurrent() } }
-    fun skip(delta: Int) { tts.stop(); index += delta; stopped = false; scope.launch { speakCurrent() } }
+    fun skip(delta: Int) { tts.stop(); index += delta; chunkStart = 0; stopped = false; scope.launch { speakCurrent() } }
     fun stop() { stopped = true; speaking = false; tts.stop(); session?.view?.speakRect = null; session = null }
     fun shutdown() { runCatching { tts.stop(); tts.shutdown() } }
 }

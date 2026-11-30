@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -117,7 +118,19 @@ object Library {
             } finally { d.close() }
         } catch (_: Throwable) {
         }
-        App.db.indexPages(f.path, pages)
+        App.db.indexPages(f.path, pages, f.mtime)
+    }
+
+    fun resetIndex(rebuild: Boolean) {
+        App.prefs.indexText = false
+        App.instance.scope.launch {
+            indexJob?.cancelAndJoin()
+            withContext(Dispatchers.IO) { App.db.clearSearchIndex() }
+            status.value = ""
+            changed()
+            App.prefs.indexText = rebuild
+            if (rebuild) startIndexing()
+        }
     }
 
     // ---- Thumbnails ----
