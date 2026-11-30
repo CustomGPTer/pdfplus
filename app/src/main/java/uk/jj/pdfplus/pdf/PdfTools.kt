@@ -333,7 +333,7 @@ object PdfTools {
             setCanModifyAnnotations(annotate)
             setCanFillInForm(annotate)
         }
-        val memory = com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()
+        val memory = com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly().setTempDir(uk.jj.pdfplus.App.instance.cacheDir)
         com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(input), password.orEmpty(), memory).use { pdf ->
             require(pdf.currentAccessPermission.isOwnerPermission) { "The owner password is required to change protection" }
             pdf.protect(com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy(owner, openPw, policy).apply {
@@ -347,7 +347,7 @@ object PdfTools {
     }
 
     fun unlock(input: String, password: String, out: String) {
-        com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(input), password, com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()).use { pdf ->
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(File(input), password, com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly().setTempDir(uk.jj.pdfplus.App.instance.cacheDir)).use { pdf ->
             require(pdf.currentAccessPermission.isOwnerPermission) { "Enter the owner password to remove protection" }
             pdf.isAllSecurityToBeRemoved = true
             pdf.save(out)
