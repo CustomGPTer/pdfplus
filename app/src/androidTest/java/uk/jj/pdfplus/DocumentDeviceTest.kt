@@ -106,9 +106,11 @@ class DocumentDeviceTest {
         read(output) { pdf ->
             assertTrue(pdf.pageText(0).contains("Résumé"))
             assertTrue(pdf.pageText(0).contains("東京"))
+            pdf.addNote(0, 35f, 35f, "Keep this mark", android.graphics.Color.BLUE)
             PageOps.duplicate(pdf, listOf(0))
             pdf.structureChanged()
             assertEquals(3, pdf.pageCount)
+            assertTrue(pdf.annots(1).any { it.contents == "Keep this mark" })
             pdf.save()
         }
         read(output) { assertEquals(3, it.pageCount) }

@@ -246,14 +246,55 @@ object PageOps {
     }
 
     fun duplicate(d: PdfDoc, selected: List<Int>) = d.operation("Arrange pages") { pdf ->
-        // Copy the complete page into an independent document before grafting it back.
+        // Copy page content into an independent document before grafting it back.
         val copy = com.artifex.mupdf.fitz.PDFDocument()
         try {
             for (index in selected.sortedDescending()) {
                 copy.graftPage(-1, pdf, index)
                 pdf.graftPage(index + 1, copy, copy.countPages() - 1)
+                duplicateAnnotations(pdf, pdf.findPage(index), pdf.findPage(index + 1))
             }
         } finally { copy.destroy() }
+    }
+
+    private fun duplicateAnnotations(pdf: PDFDocument, source: PDFObject, target: PDFObject) {
+        val original = source.get("Annots")
+        if (original == null || !original.isArray || original.size() == 0) return
+        val annotations = pdf.newArray()
+        val copies = (0 until original.size()).map { pdf.addObject(pdf.newDictionary()) }
+        val references = (0 until original.size()).associate { original.get(it).asIndirect() to copies[it] }
+        val fields = pdf.trailer.get("Root")?.get("AcroForm")?.get("Fields")
+        for (i in copies.indices) {
+            val from = original.get(i).resolve()
+            val to = copies[i]
+            val widget = from.get("Subtype").asName() == "Widget"
+            val signature = widget && from.getInheritable("FT").asName() == "Sig"
+            for (key in from) {
+                val name = key.asName()
+                if (name in setOf("P", "NM", "StructParent", "Parent", "Popup", "IRT", "Kids")) continue
+                if (signature && name in setOf("V", "DV", "AP", "AS")) continue
+                to.put(key, from.get(key))
+            }
+            to.put("P", target)
+            to.put("NM", java.util.UUID.randomUUID().toString())
+            for (link in listOf("Popup", "IRT", "Parent")) {
+                if (widget && link == "Parent") continue
+                val ref = from.get(link)
+                if (ref != null && ref.isIndirect) references[ref.asIndirect()]?.let { to.put(link, it) }
+            }
+            if (widget) {
+                for (name in listOf("FT", "Ff", "DA", "Q", "V", "DV", "Opt", "MaxLen")) {
+                    if (signature && name in setOf("V", "DV")) continue
+                    val value = from.getInheritable(name)
+                    if (value != null && !value.isNull) to.put(name, value)
+                }
+                to.put("T", "PDFPlus copy " + to.asIndirect())
+                check(fields != null && fields.isArray) { "This document has an invalid form field tree" }
+                fields.push(to)
+            }
+            annotations.push(to)
+        }
+        target.put("Annots", annotations)
     }
 
     fun insertFrom(d: PdfDoc, at: Int, path: String) = d.operation("Insert pages") { pdf ->
