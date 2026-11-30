@@ -131,6 +131,31 @@ fun Context.importUri(uri: Uri, dir: File, fallbackExt: String = ""): File? = ru
     } catch (e: Exception) { out.delete(); throw e }
 }.getOrNull()
 
-fun Context.readBytes(uri: Uri): ByteArray? = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes() } }.getOrNull()
+fun Context.readBytes(uri: Uri, limit: Int = 16 * 1024 * 1024): ByteArray? = runCatching {
+    contentResolver.openInputStream(uri)!!.use { input ->
+        val bytes = java.io.ByteArrayOutputStream()
+        val block = ByteArray(16384)
+        while (true) {
+            val n = input.read(block)
+            if (n < 0) break
+            require(bytes.size() + n <= limit)
+            bytes.write(block, 0, n)
+        }
+        bytes.toByteArray()
+    }
+}.getOrNull()
+
+suspend fun Context.stampImage(uri: Uri): Pair<ByteArray, Float>? = withContext(kotlinx.coroutines.Dispatchers.IO) {
+    val folder = java.nio.file.Files.createTempDirectory(cacheDir.toPath(), "stamp-").toFile()
+    try {
+        val src = importUri(uri, folder) ?: return@withContext null
+        val bitmap = uk.jj.pdfplus.pdf.PdfTools.loadUpright(src.path, 2000) ?: return@withContext null
+        try {
+            val bytes = java.io.ByteArrayOutputStream()
+            check(bitmap.compress(if (bitmap.hasAlpha()) android.graphics.Bitmap.CompressFormat.PNG else android.graphics.Bitmap.CompressFormat.JPEG, 90, bytes))
+            bytes.toByteArray() to bitmap.width.toFloat() / bitmap.height
+        } finally { bitmap.recycle() }
+    } finally { folder.deleteRecursively() }
+}
 
 fun signatureDir(): File = File(App.instance.filesDir, "signatures").apply { mkdirs() }
