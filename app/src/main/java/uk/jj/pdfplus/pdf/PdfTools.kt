@@ -76,7 +76,7 @@ object PdfTools {
                 val dst = PDFDocument()
                 try {
                     for (i in start until end) dst.graftPage(-1, src, i)
-                    val f = File(outDir, "$baseName - part $part.pdf")
+                    val f = uk.jj.pdfplus.data.Library.uniqueFile(outDir, "$baseName - part $part.pdf")
                     dst.save(f.absolutePath, SAVE); out.add(f)
                 } finally { dst.destroy() }
                 start = end; part++
@@ -444,11 +444,12 @@ object PdfTools {
 
     /** fit: true = each page is A4 with the picture centred, false = page matches the picture. */
     fun imagesToPdf(images: List<String>, out: String, fit: Boolean, quality: Int = 85, progress: (Int, Int) -> Unit = { _, _ -> }) {
+        require(images.isNotEmpty()) { "Choose at least one readable image" }
         val doc = PDFDocument()
         try {
             images.forEachIndexed { n, path ->
                 progress(n, images.size)
-                val bmp = loadUpright(path, 2600) ?: return@forEachIndexed
+                val bmp = loadUpright(path, 2600) ?: throw IllegalArgumentException("Could not read image ${n + 1}")
                 val bos = ByteArrayOutputStream(); bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
                 addImagePage(doc, bos.toByteArray(), bmp.width, bmp.height, fit); bmp.recycle()
             }

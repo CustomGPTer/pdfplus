@@ -80,8 +80,11 @@ fun Context.importUri(uri: Uri, dir: File, fallbackExt: String = ""): File? = ru
     if (fallbackExt.isNotEmpty() && !name.contains('.')) name += ".$fallbackExt"
     dir.mkdirs()
     val out = Library.uniqueFile(dir, name)
-    contentResolver.openInputStream(uri)!!.use { i -> FileOutputStream(out).use { o -> i.copyTo(o) } }
-    out
+    try {
+        contentResolver.openInputStream(uri)!!.use { i -> FileOutputStream(out).use { o -> i.copyTo(o); o.fd.sync() } }
+        check(out.length() > 0L)
+        out
+    } catch (e: Exception) { out.delete(); throw e }
 }.getOrNull()
 
 fun Context.readBytes(uri: Uri): ByteArray? = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes() } }.getOrNull()

@@ -103,6 +103,7 @@ class MainActivity : FragmentActivity() {
         if (access != hasAccess || access) { hasAccess = access; Library.scan() }
         uk.jj.pdfplus.extras.Drive.sync(this)
         if (App.prefs.appLock && leftAt > 0 && System.currentTimeMillis() - leftAt > 60_000 && !locked) { locked = true; privateUnlocked = false; unlock() }
+        if (leftAt > 0 && System.currentTimeMillis() - leftAt > 60_000) privateUnlocked = false
     }
 
     override fun onPause() { super.onPause(); leftAt = System.currentTimeMillis(); Reader.saveAll(); uk.jj.pdfplus.extras.Drive.sync(this) }
@@ -163,6 +164,11 @@ class MainActivity : FragmentActivity() {
                     Text("PDF+ is locked", Modifier.padding(12.dp), style = MaterialTheme.typography.titleMedium)
                     Button(onClick = { unlock() }) { Text("Unlock") }
                 }
+                current?.isPrivate == true && !privateUnlocked -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center) {
+                    Text("Private document locked", Modifier.padding(12.dp))
+                    Button(onClick = { authenticate("Open the private folder") { privateUnlocked = true } }) { Text("Unlock") }
+                    TextButton(onClick = { Reader.hide() }) { Text("Back") }
+                }
                 current != null -> ReaderScreen(current, speaker) { Reader.hide() }
                 else -> Home()
             }
@@ -205,10 +211,11 @@ class MainActivity : FragmentActivity() {
     /** Documents still open in the background: one tap goes back to them. */
     @Composable
     private fun OpenTabs() {
-        if (Reader.sessions.isEmpty()) return
+        val visible = Reader.sessions.filter { !it.isPrivate || privateUnlocked }
+        if (visible.isEmpty()) return
         Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Open:", style = MaterialTheme.typography.labelMedium)
-            for (s in Reader.sessions) TextButton(onClick = { Reader.current = s }) { Text(s.name.removeSuffix(".pdf").take(18), maxLines = 1) }
+            for (s in visible) TextButton(onClick = { Reader.current = s }) { Text(s.name.removeSuffix(".pdf").take(18), maxLines = 1) }
         }
     }
 }

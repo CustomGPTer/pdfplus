@@ -1,6 +1,9 @@
 package uk.jj.pdfplus.ui
 
 import androidx.compose.foundation.Image
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Button
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -120,18 +123,16 @@ class FileActions(private val ctx: android.content.Context, private val scope: k
     fun favourite(f: PdfFile) = io { App.db.setFavourite(f.path, !f.favourite) }
     fun clearRecent(f: PdfFile) = io { App.db.clearRecent(f.path) }
     fun share(f: PdfFile) = ctx.shareFiles(listOf(File(f.path)))
-    fun setPrivate(f: PdfFile, private: Boolean) = scope.launch {
-        Reader.sessions.firstOrNull { it.path == f.path }?.let { Reader.closeTab(it) }
+    fun setPrivate(f: PdfFile, private: Boolean) = Reader.prepareFileOperation(f.path) { scope.launch {
         val ok = withContext(Dispatchers.IO) { Library.setPrivate(f, private) }
         ctx.toast(if (!ok) "Could not move the file." else if (private) "Moved to the private folder. Other apps can no longer see it." else "Moved to Documents/PDF+.")
-    }
+    } }
 
-    fun setSynced(f: PdfFile, on: Boolean) = scope.launch {
-        Reader.sessions.firstOrNull { it.path == f.path }?.let { Reader.closeTab(it) }
+    fun setSynced(f: PdfFile, on: Boolean) = Reader.prepareFileOperation(f.path) { scope.launch {
         val ok = withContext(Dispatchers.IO) { Library.moveTo(f, if (on) uk.jj.pdfplus.extras.Drive.syncedDir() else App.outputDir()) }
         ctx.toast(if (!ok) "Could not move the file." else if (on) "Moved to Documents/PDF+/Synced. Turn on file sync in Settings, Google Drive, if it is off." else "Moved to Documents/PDF+. The copy in Drive is left where it is.")
         if (ok && on) uk.jj.pdfplus.extras.Drive.sync(ctx, force = true)
-    }
+    } }
 
     @Composable
     fun Dialogs() {
@@ -141,15 +142,14 @@ class FileActions(private val ctx: android.content.Context, private val scope: k
                 val f = remember(d) { Field("Name", d.f.name.removeSuffix(".pdf")) }
                 FormDialog("Rename", listOf(f), "Rename", onDismiss = { dialog = null }) {
                     dialog = null
-                    scope.launch { val ok = withContext(Dispatchers.IO) { Library.rename(d.f, f.value) }; if (!ok) ctx.toast("Could not rename. A file with that name may already exist.") }
+                    Reader.prepareFileOperation(d.f.path) { scope.launch { val ok = withContext(Dispatchers.IO) { Library.rename(d.f, f.value) }; if (!ok) ctx.toast("Could not rename. A file with that name may already exist.") } }
                 }
             }
             is FileDialog.Delete -> ConfirmDialog("Delete this file?", "${d.f.name} will be deleted from your phone. This cannot be undone.", "Delete", { dialog = null }) {
-                scope.launch {
-                    Reader.sessions.firstOrNull { it.path == d.f.path }?.let { Reader.closeTab(it) }
+                Reader.prepareFileOperation(d.f.path) { scope.launch {
                     val ok = withContext(Dispatchers.IO) { Library.delete(d.f) }
                     if (!ok) ctx.toast("Could not delete the file.")
-                }
+                } }
             }
             is FileDialog.Tags -> {
                 val f = remember(d) { Field("Tags, separated by commas", d.f.tagList.joinToString(", ")) }
@@ -220,7 +220,14 @@ fun HomeTab(needsAccess: Boolean, onGrant: () -> Unit, onUnlockPrivate: (() -> U
     val rev = Library.revision.intValue
     val recent by produceState(emptyList<PdfFile>(), rev) { value = withContext(Dispatchers.IO) { App.db.recent(40) } }
     val total by produceState(0, rev) { value = withContext(Dispatchers.IO) { App.db.allFiles().size } }
+    val openPdf = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val file = withContext(Dispatchers.IO) { ctx.importUri(uri, File(App.outputDir(), "Opened"), "pdf") }
+            if (file != null) { Library.register(file); Reader.open(file.absolutePath) } else ctx.toast("Could not open this PDF.")
+        }
+    }
     Column(Modifier.fillMaxSize()) {
+        Button(onClick = { openPdf.launch(arrayOf("application/pdf")) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) { Text("Open PDF") }
         SearchField(query, { query = it }, "Search names and inside documents")
         if (Library.scanning.value) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (query.length >= 2) { SearchResults(query); return@Column }

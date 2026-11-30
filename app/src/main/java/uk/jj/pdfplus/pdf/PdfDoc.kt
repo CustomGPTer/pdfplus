@@ -19,6 +19,8 @@ import com.artifex.mupdf.fitz.StructuredText
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import uk.jj.pdfplus.App
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Date
 
 class NeedsPassword : Exception("This PDF is password protected")
@@ -92,6 +94,8 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     var sizes: Array<FloatArray> = emptyArray()
         private set
     private var sizesKnown = BooleanArray(0)
+    private var requiresFullSave = false
+    private var pendingSave = false
 
     private val pages = object : LinkedHashMap<Int, Page>(16, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<Int, Page>): Boolean {
@@ -107,7 +111,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     }
 
     val isPdf: Boolean get() = pdf != null
-    val hasChanges: Boolean get() = pdf?.hasUnsavedChanges() == true
+    val hasChanges: Boolean get() = pendingSave || pdf?.hasUnsavedChanges() == true
     val canUndo: Boolean get() = pdf?.canUndo() == true
     val canRedo: Boolean get() = pdf?.canRedo() == true
     val title: String get() = runCatching { doc.getMetaData(Document.META_INFO_TITLE) }.getOrNull().orEmpty()
@@ -290,7 +294,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
             r
         } catch (e: Throwable) {
             if (began) runCatching { p.abandonOperation() }
-            null
+            throw e
         }
     }
 
@@ -442,7 +446,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Permanently removes everything under the redaction marks. [pageNo] = -1 applies to all pages. */
     fun applyRedactions(pageNo: Int, blackBoxes: Boolean): Int {
         var n = 0
-        op("Redact") {
+        val applied = op("Redact") {
             val range = if (pageNo >= 0) pageNo..pageNo else 0 until pageCount
             for (i in range) {
                 val pg = pdfPage(i) ?: continue
@@ -453,8 +457,10 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
                 pg.update()
                 texts.remove(i)?.let { runCatching { it.destroy() } }
             }
-        }
-        return n
+            true
+        } == true
+        if (applied && n > 0) requiresFullSave = true
+        return if (applied) n else 0
     }
 
     fun moveAnnot(i: Int, index: Int, dx: Float, dy: Float) = op("Move") {
@@ -579,8 +585,8 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
 
     // ---- History and saving ----
 
-    fun undo() { runCatching { pdf?.undo() }; dropCaches() }
-    fun redo() { runCatching { pdf?.redo() }; dropCaches() }
+    fun undo() { pdf?.undo(); dropCaches() }
+    fun redo() { pdf?.redo(); dropCaches() }
 
     /** Called after an operation that changes page count or geometry. */
     fun structureChanged() { dropCaches(); initSizes() }
@@ -588,8 +594,8 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Writes changes back to the file the document was opened from. */
     fun save() {
         val p = pdf ?: return
-        if (!p.hasUnsavedChanges()) return
-        if (p.canBeSavedIncrementally()) {
+        if (!hasChanges) return
+        if (!requiresFullSave && !pendingSave && p.canBeSavedIncrementally()) {
             p.save(path, "incremental")
         } else {
             saveAs(path)
@@ -599,15 +605,29 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     /** Saves a clean full copy to [target]. If [target] is this document's own file it is replaced safely and reopened. */
     fun saveAs(target: String, options: String = "garbage=2,compress") {
         val p = pdf ?: return
-        val same = File(target).absolutePath == File(path).absolutePath
-        if (!same) { p.save(target, options); return }
-        val tmp = File("$target.saving")
-        p.save(tmp.absolutePath, options)
-        dropCaches()
-        runCatching { doc.destroy() }
-        val dest = File(target)
-        if (!tmp.renameTo(dest)) { tmp.copyTo(dest, overwrite = true); tmp.delete() }
-        reopen()
+        val dest = File(target).canonicalFile
+        val same = dest == File(path).canonicalFile
+        if (hasChanges) pendingSave = true
+        val safeOptions = if (requiresFullSave) "garbage=4,compress" else options
+        val tmp = File.createTempFile("pdfplus-", ".saving.pdf", dest.parentFile)
+        try {
+            p.save(tmp.absolutePath, safeOptions)
+            check(tmp.length() > 0) { "The saved document was empty" }
+            val verify = Document.openDocument(tmp.absolutePath)
+            try {
+                check(!verify.needsPassword() || password?.let { verify.authenticatePassword(it) } == true) { "Saved document could not be authenticated" }
+                check(verify.countPages() == p.countPages()) { "Saved page count does not match" }
+            } finally { verify.destroy() }
+            java.io.RandomAccessFile(tmp, "rw").use { it.fd.sync() }
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            if (same) {
+                dropCaches()
+                doc.destroy()
+                reopen()
+                requiresFullSave = false
+                pendingSave = false
+            }
+        } finally { tmp.delete() }
     }
 
     private fun reopen() {
