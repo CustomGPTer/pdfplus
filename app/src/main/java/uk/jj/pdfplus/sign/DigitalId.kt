@@ -88,7 +88,7 @@ object DigitalId {
             val contentSigner = JcaContentSignerBuilder(algorithm).build(id.key)
             gen.addSignerInfoGenerator(JcaSignerInfoGeneratorBuilder(JcaDigestCalculatorProviderBuilder().build()).build(contentSigner, id.cert))
             gen.addCertificates(JcaCertStore(id.chain))
-            gen.open(signedBytes, false).use { stm.copyTo(it) }
+            gen.open(signedBytes, false).use { SignatureInput(stm).copyTo(it) }
             return signedBytes.toByteArray()
         }
 

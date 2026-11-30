@@ -24,7 +24,7 @@ internal object SignatureCheck {
         var subject = ""
         val verifier = object : PKCS7Verifier() {
             override fun checkDigest(stream: FitzInputStream, signature: ByteArray): Int {
-                val parser = CMSSignedDataParser(JcaDigestCalculatorProviderBuilder().build(), CMSTypedStream(stream), signature)
+                val parser = CMSSignedDataParser(JcaDigestCalculatorProviderBuilder().build(), CMSTypedStream(SignatureInput(stream)), signature)
                 return try {
                     parser.signedContent.drain()
                     val certificates = parser.certificates.getMatches(null).filterIsInstance<X509CertificateHolder>()
