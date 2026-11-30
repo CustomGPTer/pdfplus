@@ -52,6 +52,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -177,7 +178,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                         }
                     }
                     if (Reader.sessions.size > 1 && !searching) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (t in Reader.sessions) FilterChip(
+                        for (t in Reader.sessions.filter { !it.isPrivate || it === s }) FilterChip(
                             selected = t === s, onClick = { Reader.current = t },
                             label = { Text(t.name.removeSuffix(".pdf").take(22), maxLines = 1) },
                             trailingIcon = { Icon(Icons.Default.Close, "Close tab", Modifier.size(16.dp).clickable { Reader.closeTab(t); if (Reader.current == null) onBack() }) },
@@ -456,6 +457,13 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
                 }
             }
         }
+        RDialog.UnsavedClose -> AlertDialog(
+            onDismissRequest = close,
+            title = { Text("Save changes before closing?") },
+            text = { Text("This document has unsaved changes.") },
+            confirmButton = { TextButton(onClick = { close(); s.save { Reader.closeTab(s) } }) { Text("Save and close") } },
+            dismissButton = { Row { TextButton(onClick = close) { Text("Cancel") }; TextButton(onClick = { close(); Reader.closeTab(s, discard = true) }) { Text("Discard") } } }
+        )
         is RDialog.Message -> ConfirmDialog(d.title, d.text, "Close", close) {}
     }
 }

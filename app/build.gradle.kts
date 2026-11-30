@@ -19,8 +19,8 @@ android {
         applicationId = "uk.jj.pdfplus"
         minSdk = 30
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.1"
+        versionCode = 4
+        versionName = "1.0.2"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -40,7 +40,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (signingProps.getProperty("storeFile") != null) signingConfigs.getByName("release") else null
         }
     }
 

@@ -78,14 +78,14 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
 
     fun allTags(): List<String> {
         val set = sortedSetOf<String>(String.CASE_INSENSITIVE_ORDER)
-        readableDatabase.rawQuery("SELECT tags FROM files WHERE tags!=''", null).use { c ->
+        readableDatabase.rawQuery("SELECT tags FROM files WHERE tags!='' AND source!='private'", null).use { c ->
             while (c.moveToNext()) c.getString(0).split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { set.add(it) }
         }
         return set.toList()
     }
 
     /** Insert new files and refresh size/mtime of changed ones; keeps user data (favourite, tags, position). */
-    fun upsertScanned(found: List<PdfFile>, source: String) {
+    fun upsertScanned(found: List<PdfFile>, source: String, complete: Boolean = true) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -107,7 +107,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                     db.delete("pagetext", "path=?", arrayOf(f.path))
                 }
             }
-            for (gone in existing.keys) removeInternal(db, gone)
+            if (complete) for (gone in existing.keys) if (!java.io.File(gone).exists()) removeInternal(db, gone)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -146,6 +146,15 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     fun setTags(path: String, tags: List<String>) = update(path) { put("tags", tags.joinToString(",")) }
     fun setPages(path: String, pages: Int) = update(path) { put("pages", pages) }
     fun setIndexed(path: String) = update(path) { put("indexed", 1) }
+    fun refreshAfterSave(path: String, size: Long, mtime: Long, pages: Int) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            update(path) { put("size", size); put("mtime", mtime); put("pages", pages); put("indexed", 0) }
+            db.delete("pagetext", "path=?", arrayOf(path))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
     fun markOpened(path: String) = update(path) { put("lastOpened", System.currentTimeMillis()) }
     fun setOpened(path: String, time: Long) = update(path) { put("lastOpened", time) }
     fun clearRecent(path: String) = update(path) { put("lastOpened", 0) }
@@ -183,7 +192,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     fun collections(): List<Collection> {
         val out = ArrayList<Collection>()
         readableDatabase.rawQuery(
-            "SELECT c.id, c.name, (SELECT COUNT(*) FROM collection_files f WHERE f.cid=c.id) FROM collections c ORDER BY c.name COLLATE NOCASE", null
+            "SELECT c.id, c.name, (SELECT COUNT(*) FROM collection_files f JOIN files p ON p.path=f.path WHERE f.cid=c.id AND p.source!='private') FROM collections c ORDER BY c.name COLLATE NOCASE", null
         ).use { c -> while (c.moveToNext()) out.add(Collection(c.getLong(0), c.getString(1), c.getInt(2))) }
         return out
     }
@@ -197,7 +206,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     }
 
     fun collectionFiles(id: Long): List<PdfFile> =
-        query("path IN (SELECT path FROM collection_files WHERE cid=?)", arrayOf(id.toString()))
+        query("source!='private' AND path IN (SELECT path FROM collection_files WHERE cid=?)", arrayOf(id.toString()))
 
     fun collectionsOf(path: String): Set<Long> {
         val out = HashSet<Long>()

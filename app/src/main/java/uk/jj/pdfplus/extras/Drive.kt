@@ -17,6 +17,8 @@ import org.json.JSONObject
 import uk.jj.pdfplus.App
 import uk.jj.pdfplus.data.Library
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -141,21 +143,29 @@ object Drive {
         out
     }
 
-    private fun download(t: String, id: String, dest: File) {
+    private fun download(t: String, id: String, dest: File, expectedSize: Long = 0L) {
         val c = open("$API/files/$id?alt=media", t)
         if (c.responseCode !in 200..299) throw RuntimeException("Google Drive error ${c.responseCode}")
-        val tmp = File(dest.parentFile, dest.name + ".part")
-        c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 16) } }
-        if (dest.exists()) dest.delete()
-        tmp.renameTo(dest)
+        val tmp = File.createTempFile("pdfplus-download-", ".part", dest.parentFile)
+        try {
+            c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 16); o.fd.sync() } }
+            check(tmp.length() > 0L && (expectedSize <= 0L || tmp.length() == expectedSize)) { "Incomplete download" }
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { c.disconnect(); tmp.delete() }
     }
 
     /** Fetches a Drive PDF into Documents/PDF+/Drive (skipped if the same copy is already there). */
     suspend fun fetch(t: String, item: DriveItem): File = withContext(Dispatchers.IO) {
-        val dest = File(driveDir(), item.name.replace('/', '-').let { if (it.endsWith(".pdf", true)) it else "$it.pdf" })
-        if (!dest.exists() || App.prefs.str("driveCopy:${dest.name}") != "${item.id}:${item.modified}") {
-            download(t, item.id, dest)
-            App.prefs.set("driveCopy:${dest.name}", "${item.id}:${item.modified}")
+        val dir = File(driveDir(), item.id.replace(Regex("[^A-Za-z0-9_-]"), "_")).apply { mkdirs() }
+        val name = item.name.replace('/', '-').let { if (it.endsWith(".pdf", true)) it else "$it.pdf" }
+        val key = "driveCopy:${item.id}"
+        val prev = App.prefs.str(key).split('|')
+        val original = File(dir, prev.getOrNull(2)?.takeIf { it.endsWith(".pdf", true) && !it.contains('/') } ?: name)
+        val update = prev.firstOrNull() != item.modified.toString()
+        val dest = if (update && original.exists() && prev.getOrNull(1)?.toLongOrNull() != original.lastModified()) Library.uniqueFile(dir, name) else original
+        if (!dest.exists() || update) {
+            download(t, item.id, dest, item.size)
+            App.prefs.set(key, "${item.modified}|${dest.lastModified()}|${dest.name}")
         }
         Library.register(dest); dest
     }
@@ -243,26 +253,40 @@ object Drive {
             c.outputStream.use { it.write(JSONObject().put("name", SYNC_FOLDER).put("mimeType", FOLDER).toString().toByteArray()) }
             folder = JSONObject(read(c)).getString("id")
         }
-        val remote = list(t, "'$folder' in parents and mimeType='application/pdf' and trashed=false").associateBy { it.name }
+        val remoteItems = list(t, "'$folder' in parents and mimeType='application/pdf' and trashed=false")
+        check(remoteItems.groupBy { it.name }.values.none { it.size > 1 }) { "Duplicate filenames in the synced Drive folder. Rename the duplicates before syncing." }
+        val remote = remoteItems.associateBy { it.name }
         val local = (syncedDir().listFiles() ?: emptyArray()).filter { it.isFile && it.name.endsWith(".pdf", true) }.associateBy { it.name }
         var moved = 0
+        val conflicts = ArrayList<String>()
+        fun baseline(name: String) = "syncBaseline:$folder:$name"
+        fun remember(name: String, localTime: Long, remoteTime: Long) = App.prefs.set(baseline(name), "$localTime|$remoteTime")
         for ((name, f) in local) {
             val r = remote[name]
+            val last = App.prefs.str(baseline(name)).split('|')
+            val localChanged = last.getOrNull(0)?.toLongOrNull() != f.lastModified()
+            val remoteChanged = r != null && last.getOrNull(1)?.toLongOrNull() != r.modified
+            if (r != null && localChanged && remoteChanged) {
+                conflicts.add(name); continue
+            }
             when {
-                r == null || f.lastModified() > r.modified + 3000 -> {
+                r == null || (localChanged && !remoteChanged) -> {
                     status.value = "Uploading $name"
                     val id = upload(t, r?.id, name, folder, "application/pdf", { f.inputStream() }, f.length())
                     // adopt Drive's timestamp so the two copies read as identical next time
-                    runCatching { JSONObject(read(open("$API/files/$id?fields=modifiedTime", t))).optString("modifiedTime").let { f.setLastModified(Instant.parse(it).toEpochMilli()) } }
+                    val remoteTime = Instant.parse(JSONObject(read(open("$API/files/$id?fields=modifiedTime", t))).getString("modifiedTime")).toEpochMilli()
+                    f.setLastModified(remoteTime); remember(name, f.lastModified(), remoteTime)
                     moved++
                 }
-                r.modified > f.lastModified() + 3000 -> { status.value = "Downloading $name"; download(t, r.id, f); f.setLastModified(r.modified); Library.register(f); moved++ }
+                remoteChanged && !localChanged -> { status.value = "Downloading $name"; download(t, r.id, f, r.size); f.setLastModified(r.modified); remember(name, f.lastModified(), r.modified); Library.register(f); moved++ }
+                else -> remember(name, f.lastModified(), r.modified)
             }
         }
         for ((name, r) in remote) if (name !in local) {
             status.value = "Downloading $name"
-            val f = File(syncedDir(), name); download(t, r.id, f); f.setLastModified(r.modified); Library.register(f); moved++
+            val f = File(syncedDir(), name.replace('/', '-')); download(t, r.id, f, r.size); f.setLastModified(r.modified); remember(name, f.lastModified(), r.modified); Library.register(f); moved++
         }
+        check(conflicts.isEmpty()) { "Both copies differ: ${conflicts.joinToString()}. Neither copy was overwritten." }
         return moved
     }
 

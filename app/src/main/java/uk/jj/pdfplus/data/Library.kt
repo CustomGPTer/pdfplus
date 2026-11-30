@@ -47,7 +47,7 @@ object Library {
                         App.outputDir().listFiles()?.filter { it.isFile && it.name.endsWith(".pdf", true) }
                             ?.forEach { found.add(PdfFile(it.absolutePath, it.name, it.length(), it.lastModified())) }
                     }
-                    App.db.upsertScanned(found, "phone")
+                    App.db.upsertScanned(found, "phone", hasAllFilesAccess())
                     val priv = App.privateDir().listFiles()?.filter { it.isFile }?.map { PdfFile(it.absolutePath, it.name, it.length(), it.lastModified()) } ?: emptyList()
                     App.db.upsertScanned(priv, "private")
                 }
@@ -180,9 +180,9 @@ object Library {
         val src = File(f.path)
         val dest = uniqueFile(dir, src.name)
         return try {
-            if (!src.renameTo(dest)) { src.copyTo(dest); src.delete() }
+            if (!src.renameTo(dest)) { src.copyTo(dest); check(dest.length() == src.length()); check(src.delete()) }
             App.db.rename(f.path, dest.absolutePath, dest.name); changed(); true
-        } catch (_: Exception) { dest.delete(); false }
+        } catch (_: Exception) { if (src.exists()) dest.delete(); false }
     }
 
     /** Moves a file into the app's private folder (hidden from other apps) or back out to Documents/PDF+. */
@@ -190,10 +190,11 @@ object Library {
         val src = File(f.path)
         val dest = uniqueFile(if (private) App.privateDir() else App.outputDir(), src.name)
         return try {
-            src.copyTo(dest); src.delete()
+            if (!src.renameTo(dest)) { src.copyTo(dest); check(dest.length() == src.length()); check(src.delete()) }
             App.db.rename(f.path, dest.absolutePath, dest.name)
             App.db.setSource(dest.absolutePath, if (private) "private" else "phone")
+            App.db.refreshAfterSave(dest.absolutePath, dest.length(), dest.lastModified(), f.pages)
             changed(); true
-        } catch (_: Exception) { dest.delete(); false }
+        } catch (_: Exception) { if (src.exists()) dest.delete(); false }
     }
 }

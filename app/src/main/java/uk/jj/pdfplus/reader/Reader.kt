@@ -58,6 +58,7 @@ sealed class RDialog {
     class StampPick(val page: Int, val x: Float, val y: Float) : RDialog()
     class CertSign(val page: Int, val rect: RectF, val existing: Int = -1) : RDialog()
     class Message(val title: String, val text: String) : RDialog()
+    object UnsavedClose : RDialog()
 }
 
 class Selection(val page: Int, val quads: List<FloatArray>, val a: FloatArray, val b: FloatArray)
@@ -65,6 +66,7 @@ class Selection(val page: Int, val quads: List<FloatArray>, val a: FloatArray, v
 /** One open document (a tab). Holds the engine handle, the page view and everything the toolbars change. */
 class Session(val path: String, private val scope: CoroutineScope) : PdfViewListener {
     val name: String get() = File(path).name
+    val isPrivate: Boolean get() = runCatching { File(path).canonicalPath.startsWith(App.privateDir().canonicalPath + File.separator) }.getOrDefault(true)
     var doc by mutableStateOf<PdfDoc?>(null)
     var loading by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
@@ -191,7 +193,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     fun edit(page: Int = -1, structure: Boolean = false, block: (PdfDoc) -> Unit) {
         val d = doc ?: return
         scope.launch {
-            withContext(Mu) { runCatching { block(d) } }
+            val result = withContext(Mu) { runCatching { block(d) } }
+            if (result.isFailure) toast = "The document could not be edited. Your existing changes have been kept."
             afterChange(page, structure)
         }
     }
@@ -210,20 +213,24 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         changeTick++
     }
 
-    fun undo() = edit { it.undo() }
-    fun redo() = edit { it.redo() }
+    fun undo() = edit(structure = true) { it.undo() }
+    fun redo() = edit(structure = true) { it.redo() }
 
-    fun save(then: () -> Unit = {}) {
-        val d = doc ?: return then()
+    fun save(failed: () -> Unit = {}, then: () -> Unit = {}) {
+        val d = doc ?: return failed()
         view?.commitInk()
         scope.launch {
-            val ok = withContext(Mu) { runCatching { if (d.hasChanges) d.save(); true }.getOrDefault(false) }
+            val result = withContext(Mu) { runCatching { val changed = d.hasChanges; if (changed) d.save(); changed } }
+            val ok = result.isSuccess
             if (ok) {
                 unsaved = false
-                withContext(Dispatchers.IO) { val f = File(path); App.db.ensure(path, f.name, f.length(), f.lastModified()) }
+                if (result.getOrDefault(false)) {
+                    withContext(Dispatchers.IO) { val f = File(path); App.db.refreshAfterSave(path, f.length(), f.lastModified(), d.pageCount) }
+                    Library.changed(); Library.startIndexing()
+                }
                 pageCount = d.pageCount
-            } else toast = "Could not save to this location. Use Save a copy."
-            then()
+                then()
+            } else { toast = "Could not save to this location. Use Save a copy."; failed() }
         }
     }
 
@@ -243,10 +250,11 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         }
     }
 
-    fun close() {
+    fun close(then: () -> Unit = {}) {
+        searchJob?.cancel()
         savePosition()
         val d = doc; doc = null; view?.setDocument(null); view = null
-        if (d != null) scope.launch(Mu) { runCatching { d.close() } }
+        if (d != null) scope.launch { withContext(Mu) { runCatching { d.close() } }; then() } else then()
     }
 
     fun savePosition() {
@@ -455,22 +463,39 @@ object Reader {
     fun open(path: String, page: Int = -1) {
         val existing = sessions.firstOrNull { it.path == path }
         if (existing != null) { current = existing; if (page >= 0) existing.goTo(page); return }
-        if (sessions.size >= 6) closeTab(sessions.first())
+        if (sessions.size >= 6) { current?.toast = "Close a document tab before opening another (maximum six)."; return }
         val s = Session(path, App.instance.scope)
         sessions.add(s); current = s
         s.open(atPage = page)
     }
 
-    fun closeTab(s: Session) {
+    fun closeTab(s: Session, discard: Boolean = false, finished: () -> Unit = {}) {
         val finish = {
-            s.close(); sessions.remove(s)
-            if (current === s) current = sessions.lastOrNull()
+            s.close {
+                sessions.remove(s)
+                if (current === s) current = sessions.lastOrNull()
+                finished()
+            }
         }
-        if (s.unsaved && App.prefs.autoSave) s.save { finish() } else finish()
+        s.view?.commitInk()
+        App.instance.scope.launch {
+            val changed = s.read { it.hasChanges } ?: false
+            if (changed && !discard) {
+                if (App.prefs.autoSave) s.save(then = finish)
+                else { current = s; s.dialog = RDialog.UnsavedClose }
+            } else finish()
+        }
+    }
+
+    /** Save open edits and close the native handle before a file is renamed, moved or deleted. */
+    fun prepareFileOperation(path: String, finished: () -> Unit) {
+        val s = sessions.firstOrNull { it.path == path } ?: return finished()
+        val close = { s.close { sessions.remove(s); if (current === s) current = sessions.lastOrNull(); finished() } }
+        if (s.doc == null) close() else s.save(then = close)
     }
 
     /** Leave the reader but keep tabs open. */
-    fun hide() { current?.let { if (it.unsaved && App.prefs.autoSave) it.save(); it.savePosition() }; current = null }
+    fun hide() { current?.let { it.view?.commitInk(); if (App.prefs.autoSave && it.doc != null) it.save(); it.savePosition() }; current = null }
 
-    fun saveAll() { for (s in sessions) { if (s.unsaved && App.prefs.autoSave) s.save(); s.savePosition() } }
+    fun saveAll() { for (s in sessions) { s.view?.commitInk(); if (App.prefs.autoSave && s.doc != null) s.save(); s.savePosition() } }
 }
