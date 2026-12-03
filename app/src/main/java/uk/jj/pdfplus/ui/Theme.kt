@@ -110,14 +110,15 @@ fun ConfirmDialog(title: String, message: String, confirm: String = "OK", onDism
 }
 
 @Composable
-fun BusyDialog(message: String, progress: Float?) {
+fun BusyDialog(message: String, progress: Float?, cancel: (() -> Unit)? = null) {
     AlertDialog(
-        onDismissRequest = {}, confirmButton = {},
+        onDismissRequest = {}, confirmButton = { cancel?.let { TextButton(onClick = it) { Text("Cancel") } } },
         title = { Text(message) },
         text = {
             Column {
                 if (progress != null && progress > 0f) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                 else LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (progress != null && progress > 0f) Text("${(progress * 100).toInt()}%")
                 Spacer(Modifier.height(4.dp))
             }
         },

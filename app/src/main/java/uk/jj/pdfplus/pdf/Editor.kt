@@ -146,7 +146,7 @@ object Editor {
     private fun acroForm(pdf: PDFDocument): PDFObject {
         val root = pdf.trailer.get("Root").resolve()
         var af = root.get("AcroForm")
-        if (af == null || af.isNull) { af = pdf.addObject(pdf.newDictionary()); root.put("AcroForm", af) }
+        if (af == null || af.isNull) { af = pdf.createObject().also { it.writeObject(pdf.newDictionary()) }; root.put("AcroForm", af) }
         af = af.resolve()
         if (af.get("Fields").let { it == null || it.isNull }) af.put("Fields", pdf.newArray())
         if (af.get("DA").let { it == null || it.isNull }) af.put("DA", "/Helv 0 Tf 0 g")
@@ -166,8 +166,8 @@ object Editor {
 
     private fun attach(pdf: PDFDocument, page: Int, widget: PDFObject) {
         val pageObj = pdf.findPage(page)
-        widget.put("P", pageObj)
-        val ref = pdf.addObject(widget)
+        if (pageObj.isIndirect) widget.put("P", pageObj)
+        val ref = pdf.createObject().also { it.writeObject(widget) }
         var annots = pageObj.get("Annots")
         if (annots == null || annots.isNull) { annots = pdf.newArray(); pageObj.put("Annots", annots) }
         annots.resolve().push(ref)
@@ -243,6 +243,58 @@ object PageOps {
     fun insertBlank(d: PdfDoc, at: Int) = d.operation("Insert page") { pdf ->
         val s = d.sizes[min(max(0, at - 1), d.pageCount - 1)]
         pdf.insertPage(at, pdf.addPage(Rect(0f, 0f, s[0], s[1]), 0, pdf.newDictionary(), ""))
+    }
+
+    fun duplicate(d: PdfDoc, selected: List<Int>) = d.operation("Arrange pages") { pdf ->
+        // Copy page content into an independent document before grafting it back.
+        val copy = com.artifex.mupdf.fitz.PDFDocument()
+        try {
+            for (index in selected.sortedDescending()) {
+                copy.graftPage(-1, pdf, index)
+                pdf.graftPage(index + 1, copy, copy.countPages() - 1)
+                duplicateAnnotations(pdf, pdf.findPage(index), pdf.findPage(index + 1))
+            }
+        } finally { copy.destroy() }
+    }
+
+    private fun duplicateAnnotations(pdf: PDFDocument, source: PDFObject, target: PDFObject) {
+        val original = source.get("Annots")
+        if (original == null || !original.isArray || original.size() == 0) return
+        val annotations = pdf.newArray()
+        val copies = (0 until original.size()).map { pdf.createObject().also { it.writeObject(pdf.newDictionary()) } }
+        val references = (0 until original.size()).associate { original.get(it).asIndirect() to copies[it] }
+        val fields = pdf.trailer.get("Root")?.get("AcroForm")?.get("Fields")
+        for (i in copies.indices) {
+            val from = original.get(i).resolve()
+            val to = copies[i]
+            val widget = from.get("Subtype").asName() == "Widget"
+            val signature = widget && from.getInheritable("FT").asName() == "Sig"
+            for (key in from) {
+                val name = key.asName()
+                if (name in setOf("P", "NM", "StructParent", "Parent", "Popup", "IRT", "Kids")) continue
+                if (signature && name in setOf("V", "DV", "AP", "AS")) continue
+                to.put(key, from.get(key))
+            }
+            if (target.isIndirect) to.put("P", target)
+            to.put("NM", java.util.UUID.randomUUID().toString())
+            for (link in listOf("Popup", "IRT", "Parent")) {
+                if (widget && link == "Parent") continue
+                val ref = from.get(link)
+                if (ref != null && ref.isIndirect) references[ref.asIndirect()]?.let { to.put(link, it) }
+            }
+            if (widget) {
+                for (name in listOf("FT", "Ff", "DA", "Q", "V", "DV", "Opt", "MaxLen")) {
+                    if (signature && name in setOf("V", "DV")) continue
+                    val value = from.getInheritable(name)
+                    if (value != null && !value.isNull) to.put(name, value)
+                }
+                to.put("T", "PDFPlus copy " + to.asIndirect())
+                check(fields != null && fields.isArray) { "This document has an invalid form field tree" }
+                fields.push(to)
+            }
+            annotations.push(to)
+        }
+        target.put("Annots", annotations)
     }
 
     fun insertFrom(d: PdfDoc, at: Int, path: String) = d.operation("Insert pages") { pdf ->

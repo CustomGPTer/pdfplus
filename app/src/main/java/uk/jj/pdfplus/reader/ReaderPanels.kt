@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -115,8 +116,18 @@ fun PageThumb(s: Session, i: Int, modifier: Modifier = Modifier) {
     }
 }
 
+internal val PanelInReader = androidx.compose.runtime.staticCompositionLocalOf { false }
+
 @Composable
 private fun Sheet(onClose: () -> Unit, title: String, content: @Composable () -> Unit) {
+    if (PanelInReader.current) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(12.dp)) {
+            TextButton(onClick = onClose) { Text("Close") }
+            Text(title, style = MaterialTheme.typography.titleLarge)
+            content()
+        }
+        return
+    }
     ModalBottomSheet(onDismissRequest = onClose) {
         Column(Modifier.padding(horizontal = 16.dp).navigationBarsPadding()) {
             Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp))
@@ -128,7 +139,7 @@ private fun Sheet(onClose: () -> Unit, title: String, content: @Composable () ->
 
 @Composable
 private fun FullScreen(onClose: () -> Unit, title: String, actions: @Composable () -> Unit = {}, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val body: @Composable () -> Unit = {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -141,6 +152,8 @@ private fun FullScreen(onClose: () -> Unit, title: String, actions: @Composable 
             }
         }
     }
+    if (PanelInReader.current) body() else Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) { body() }
+
 }
 
 @Composable
@@ -289,12 +302,34 @@ private fun PagesPanel(s: Session, onClose: () -> Unit) {
         selected.clear()
     }
     fun arrange(order: List<Int>, keep: List<Int>) { s.edit(structure = true) { PageOps.arrange(it, order) }; selected.clear(); selected.addAll(keep) }
+    val grid = rememberLazyGridState()
+    var source by remember { mutableIntStateOf(-1) }
+    var destination by remember { mutableIntStateOf(-1) }
+    fun pageAt(point: Offset): Int = grid.layoutInfo.visibleItemsInfo.firstOrNull {
+        point.x >= it.offset.x && point.x < it.offset.x + it.size.width &&
+        point.y >= it.offset.y && point.y < it.offset.y + it.size.height
+    }?.index ?: -1
     FullScreen(onClose, if (selected.isEmpty()) "Pages" else "${selected.size} selected", actions = {
         TextButton(onClick = { if (selected.size == s.pageCount) selected.clear() else { selected.clear(); selected.addAll(0 until s.pageCount) } }) { Text(if (selected.size == s.pageCount) "Clear" else "Select all") }
     }) {
-        LazyVerticalGrid(GridCells.Adaptive(104.dp), Modifier.weight(1f).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyVerticalGrid(GridCells.Adaptive(104.dp), Modifier.weight(1f).padding(8.dp).pointerInput(s.pageCount) {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { source = pageAt(it); destination = source },
+                onDragEnd = {
+                    if (source >= 0 && destination >= 0 && source != destination) {
+                        val order = (0 until s.pageCount).toMutableList()
+                        val moving = order.removeAt(source)
+                        order.add(destination, moving)
+                        arrange(order, listOf(destination))
+                    }
+                    source = -1; destination = -1
+                },
+                onDragCancel = { source = -1; destination = -1 },
+                onDrag = { event, _ -> event.consume(); val hit = pageAt(event.position); if (hit >= 0) destination = hit }
+            )
+        }, state = grid, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(s.pageCount) { i ->
-                val sel = i in selected
+                val sel = i in selected || i == destination
                 Column(Modifier.clickable { if (sel) selected.remove(i) else selected.add(i) }, horizontalAlignment = Alignment.CenterHorizontally) {
                     PageThumb(s, i, Modifier.fillMaxWidth().aspectRatio(0.72f).border(if (sel) 4.dp else 1.dp, if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant))
                     Text("${i + 1}", style = MaterialTheme.typography.labelMedium)
@@ -317,6 +352,10 @@ private fun PagesPanel(s: Session, onClose: () -> Unit) {
                 for (p in pages.reversed()) { order.removeAt(p); order.add(p + 1, p) }
                 arrange(order, pages.map { it + 1 })
             }) { Text("Move later") }
+            TextButton(enabled = any, onClick = {
+                s.edit(structure = true) { PageOps.duplicate(it, pages) }
+                selected.clear()
+            }) { Text("Duplicate") }
             TextButton(enabled = any && selected.size < s.pageCount, onClick = { confirmDelete = true }) { Text("Delete") }
             TextButton(enabled = any, onClick = {
                 s.save {
@@ -482,7 +521,7 @@ private fun LayersPanel(s: Session, onClose: () -> Unit) {
 @Composable
 private fun ScalePanel(s: Session, onClose: () -> Unit) {
     val mm = 25.4f / 72f
-    Sheet(onClose, "Drawing scale") {
+    Sheet(onClose, "Drawing scale · page ${s.page + 1}") {
         Text("Pick the scale printed on the drawing, or set it from a dimension you know.", style = MaterialTheme.typography.bodyMedium)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             FilterChip(false, { s.setScale(mm, "mm"); onClose() }, { Text("Paper size (mm)") })

@@ -52,6 +52,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +62,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -84,7 +94,7 @@ import uk.jj.pdfplus.ui.SWATCHES
 import uk.jj.pdfplus.ui.copyText
 import uk.jj.pdfplus.ui.openUrl
 import uk.jj.pdfplus.ui.printPdf
-import uk.jj.pdfplus.ui.readBytes
+import uk.jj.pdfplus.ui.stampImage
 import uk.jj.pdfplus.ui.shareFiles
 import uk.jj.pdfplus.ui.toast
 import java.io.File
@@ -104,29 +114,34 @@ enum class Panel { NONE, CONTENTS, VIEW, ANNOTS, PAGES, AI, SIGNATURES, LAYERS, 
 fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var group by remember(s) { mutableStateOf(Group.NONE) }
+    var group by remember(s) { mutableStateOf(if (s.startEditing) Group.EDIT else Group.NONE) }
+    LaunchedEffect(s) { s.startEditing = false }
     var panel by remember(s) { mutableStateOf(Panel.NONE) }
     var searching by remember(s) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var tabs by remember { mutableStateOf(false) }
+    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 720
     var confirmRedact by remember { mutableStateOf(false) }
     val night = s.colourMode == "night"
 
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        val bytes = uri?.let { ctx.readBytes(it) } ?: return@rememberLauncherForActivityResult
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
-        if (o.outWidth <= 0) { ctx.toast("That picture could not be read."); return@rememberLauncherForActivityResult }
-        s.pendingImage = bytes; s.pendingImageAspect = o.outWidth.toFloat() / o.outHeight; s.pendingLabel = ""
-        if (s.tool != RTool.IMAGE) s.pickTool(RTool.IMAGE)
-        ctx.toast("Tap the page where the picture should go.")
+        if (uri != null) scope.launch {
+            val image = runCatching { ctx.stampImage(uri) }.getOrNull()
+            if (image == null) { ctx.toast("That picture could not be read."); return@launch }
+            s.pendingImage = image.first; s.pendingImageAspect = image.second; s.pendingLabel = ""
+            if (s.tool != RTool.IMAGE) s.pickTool(RTool.IMAGE)
+            ctx.toast("Tap the page where the picture should go.")
+        }
+
     }
 
     s.onExternalLink = { url -> ctx.openUrl(url) }
     LaunchedEffect(s.toast) { s.toast?.let { ctx.toast(it); s.toast = null } }
-    DisposableEffect(s) { onDispose { if (speaker.session === s) speaker.stop() } }
+    DisposableEffect(s) { onDispose { if (speaker.session === s) speaker.stop(); if (s.doc != null) s.savePosition(); s.view?.commitInk(); s.view = null } }
 
     BackHandler {
         when {
+            panel != Panel.NONE -> panel = Panel.NONE
             searching -> { searching = false; s.search("") }
             s.tool != RTool.NONE -> s.pickTool(s.tool)
             group != Group.NONE -> group = Group.NONE
@@ -135,7 +150,8 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(if (night) Color.Black else Color(0xFFDADCE0))) {
+    Row(Modifier.fillMaxSize()) {
+    Box(Modifier.weight(1f).fillMaxSize().background(if (night) Color.Black else Color(0xFFDADCE0))) {
         androidx.compose.runtime.key(s) {
             AndroidView(factory = { c -> PdfView(c, App.instance.scope).also { s.attach(it) } }, modifier = Modifier.fillMaxSize())
         }
@@ -143,10 +159,10 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         s.error?.let { Text(it, Modifier.align(Alignment.Center).padding(32.dp), color = MaterialTheme.colorScheme.error) }
 
         // ---- top ----
-        AnimatedVisibility(s.barsVisible || searching, Modifier.align(Alignment.TopCenter)) {
+        androidx.compose.animation.AnimatedVisibility(s.barsVisible || searching, Modifier.align(Alignment.TopCenter)) {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer, shadowElevation = 3.dp) {
                 Column(Modifier.statusBarsPadding()) {
-                    if (searching) SearchBar(s) { searching = false; s.search("") } else Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (searching) SearchBar(s) { searching = false; s.search("") } else Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                         Column(Modifier.weight(1f)) {
                             Text(s.name.removeSuffix(".pdf"), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
@@ -164,23 +180,24 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                                 item("Notes and markups") { panel = Panel.ANNOTS }
                                 item("Pages") { panel = Panel.PAGES }
                                 item("Layers") { panel = Panel.LAYERS }
-                                if (App.prefs.aiEnabled) item("Ask AI") { panel = Panel.AI }
+                                if (App.prefs.aiEnabled) item("Ask AI", s.doc?.copyAllowed == true) { panel = Panel.AI }
                                 HorizontalDivider()
                                 item("Save", s.unsaved) { s.save { ctx.toast("Saved") } }
                                 item("Save a copy") { copyDialog(s, false) { ok, f -> ctx.toast(if (ok) "Copy saved to Documents/PDF+/${f.name}" else "Could not save the copy") } }
                                 item("Save a flattened copy") { copyDialog(s, true) { ok, f -> ctx.toast(if (ok) "Flattened copy saved to Documents/PDF+/${f.name}" else "Could not save the copy") } }
                                 item("Share") { s.save { ctx.shareFiles(listOf(File(s.path))) } }
-                                item("Print") { s.save { ctx.printPdf(File(s.path)) } }
+                                item("Print", s.doc?.printAllowed == true) { s.save { s.printFrom(ctx) } }
                                 item("Properties") { panel = Panel.PROPERTIES }
+                                item("Manage tabs") { tabs = true }
                                 item("Close this tab") { Reader.closeTab(s); if (Reader.current == null) onBack() }
                             }
                         }
                     }
                     if (Reader.sessions.size > 1 && !searching) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (t in Reader.sessions) FilterChip(
+                        for (t in Reader.sessions.filter { !it.isPrivate || it === s }) FilterChip(
                             selected = t === s, onClick = { Reader.current = t },
                             label = { Text(t.name.removeSuffix(".pdf").take(22), maxLines = 1) },
-                            trailingIcon = { Icon(Icons.Default.Close, "Close tab", Modifier.size(16.dp).clickable { Reader.closeTab(t); if (Reader.current == null) onBack() }) },
+
                         )
                     }
                 }
@@ -194,7 +211,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
             val ann = s.selectedAnnot
             when {
                 sel != null && s.tool == RTool.NONE -> ActionBar {
-                    Act("Copy") { scope.launch { ctx.copyText(s.selectionText()); s.view?.clearSelection(); ctx.toast("Copied") } }
+                    if (s.doc?.copyAllowed == true) Act("Copy") { scope.launch { ctx.copyText(s.selectionText()); s.view?.clearSelection(); ctx.toast("Copied") } }
                     Act("Highlight") { s.markupSelection(PDFAnnotation.TYPE_HIGHLIGHT) }
                     Act("Underline") { s.markupSelection(PDFAnnotation.TYPE_UNDERLINE) }
                     Act("Strike") { s.markupSelection(PDFAnnotation.TYPE_STRIKE_OUT) }
@@ -215,7 +232,10 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainer, shadowElevation = 6.dp) {
                     Column(Modifier.navigationBarsPadding()) {
                         if (group == Group.NONE) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            for (g in Group.entries.drop(1)) TextButton(onClick = { group = g; if (g == Group.SIGN) Unit }) { Text(g.label) }
+                            for (g in Group.entries.drop(1)) TextButton(onClick = { group = g }) {
+                                Icon(when (g) { Group.ANNOTATE -> Icons.Default.Edit; Group.SIGN -> Icons.Default.Gesture; Group.FORMS -> Icons.Default.List; Group.MEASURE -> Icons.Default.Straighten; else -> Icons.Default.Build }, null, Modifier.size(18.dp))
+                                Text(g.label, Modifier.padding(start = 4.dp))
+                            }
                             TextButton(onClick = { panel = Panel.PAGES }) { Text("Pages") }
                         } else ToolStrip(s, group, onDone = { if (s.tool != RTool.NONE) s.pickTool(s.tool); group = Group.NONE }, onPanel = { panel = it }, onPickImage = { pickImage.launch("image/*") }, onRedact = { confirmRedact = true })
                     }
@@ -224,6 +244,29 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
         }
     }
 
+    if (wide && panel != Panel.NONE) {
+        Surface(Modifier.weight(.78f).fillMaxSize(), tonalElevation = 3.dp) {
+            androidx.compose.runtime.CompositionLocalProvider(PanelInReader provides true) {
+                ReaderPanels(s, speaker, panel, { panel = Panel.NONE }, { panel = it })
+            }
+        }
+    }
+    }
+
+    if (tabs) {
+        val visible = Reader.sessions.filter { !it.isPrivate || it === s }
+        AlertDialog(onDismissRequest = { tabs = false }, title = { Text("Open documents") }, text = {
+            androidx.compose.foundation.lazy.LazyColumn { items(visible.size) { index ->
+                val tab = visible[index]
+                Column {
+                    TextButton(onClick = { tabs = false; Reader.current = tab }) { Text(tab.name + if (tab.unsaved) " · Unsaved" else "") }
+                    Row { TextButton(enabled = tab.doc != null, onClick = { tab.save { ctx.toast("Saved ${tab.name}") } }) { Text("Save") }
+                        TextButton(onClick = { tabs = false; Reader.closeTab(tab) }) { Text("Close") } }
+                }
+            } }
+        }, confirmButton = { TextButton(onClick = { tabs = false; Reader.saveAndClose(visible) }) { Text("Save and close all") } },
+           dismissButton = { TextButton(onClick = { tabs = false }) { Text("Done") } })
+    }
     if (confirmRedact) ConfirmDialog("Apply redactions?", "Everything under the redaction marks in this document is removed for good and replaced with black boxes. This cannot be undone after you save.", "Redact", { confirmRedact = false }) {
         scope.launch {
             val n = s.read { it.applyRedactions(-1, true) } ?: 0
@@ -233,7 +276,7 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     }
 
     ReaderDialogs(s, onPanel = { panel = it })
-    ReaderPanels(s, speaker, panel, onClose = { panel = Panel.NONE }, onPanel = { panel = it })
+    if (!wide) ReaderPanels(s, speaker, panel, onClose = { panel = Panel.NONE }, onPanel = { panel = it })
 }
 
 private fun copyDialog(s: Session, flatten: Boolean, done: (Boolean, File) -> Unit) {
@@ -249,11 +292,15 @@ private fun SearchBar(s: Session, onClose: () -> Unit) {
         IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close search") }
         OutlinedTextField(q, { q = it; s.search(it) }, Modifier.weight(1f), singleLine = true, placeholder = { Text("Find in document") })
         Text(
-            if (s.searchHits.isEmpty()) (if (s.searching) "…" else if (q.length >= 2) "0" else "") else "${s.searchIndex + 1}/${s.searchHits.size}" + if (s.searching) "…" else "",
+            if (s.searchHits.isEmpty()) (if (s.searching) "…" else if (q.isNotEmpty()) "0" else "") else "${s.searchIndex + 1}/${s.searchHits.size}" + if (s.searching) "…" else "",
             Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.labelLarge,
         )
         IconButton(onClick = { s.stepSearch(-1) }) { Icon(Icons.Default.KeyboardArrowUp, "Previous") }
         IconButton(onClick = { s.stepSearch(1) }) { Icon(Icons.Default.KeyboardArrowDown, "Next") }
+    }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(s.caseSensitive, { s.caseSensitive = !s.caseSensitive; s.search(q) }, { Text("Match case") })
+        FilterChip(s.wholeWord, { s.wholeWord = !s.wholeWord; s.search(q) }, { Text("Whole words") })
     }
 }
 
@@ -269,10 +316,14 @@ private fun Act(label: String, onClick: () -> Unit) = TextButton(onClick = onCli
 
 @Composable
 fun Swatch(color: Int, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.padding(4.dp).size(26.dp).clip(CircleShape).background(Color(color))
-            .border(if (selected) 3.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape).clickable(onClick = onClick)
-    )
+    val name = when (color) {
+        android.graphics.Color.BLACK -> "Black"
+        android.graphics.Color.WHITE -> "White"
+        else -> "Colour #%06X".format(color and 0xffffff)
+    }
+    Box(Modifier.size(48.dp).clickable(onClick = onClick).semantics { contentDescription = name + if (selected) ", selected" else "" }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(26.dp).clip(CircleShape).background(Color(color)).border(if (selected) 3.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+    }
 }
 
 @Composable
@@ -392,9 +443,7 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
                 LaunchedEffect(d) {
                     info = s.read { doc ->
                         val w = doc.rawWidget(d.w.page, d.w.index)
-                        val changed = runCatching { w?.incrementalChangesSinceSigning() }.getOrNull()
-                        "This box holds a digital signature." + when (changed) { true -> "\n\nThe document has been changed since it was signed."; false -> "\n\nThe document has not been changed since it was signed."; else -> "" } +
-                            "\n\nPDF+ does not check who issued the signer's certificate, so treat the name as unverified."
+                        w?.let { uk.jj.pdfplus.sign.SignatureCheck.report(it) } ?: "The signature could not be read."
                     } ?: "This box holds a digital signature."
                 }
                 ConfirmDialog("Signed", info, "Close", close) {}
@@ -406,10 +455,10 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
             val v = remember(d) { Field("Real length of that line", number = true) }
             var unit by remember { mutableStateOf("m") }
             FormDialog("Set the scale", listOf(v), "Set", "Type how long the line you just drew is in real life.", onDismiss = close, extra = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { for (u in listOf("mm", "m", "in", "ft")) FilterChip(unit == u, { unit = u }, { Text(u) }) }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) { for (u in listOf("mm", "cm", "m", "in", "ft", "yd")) FilterChip(unit == u, { unit = u }, { Text(u) }) }
             }) {
                 val real = v.value.toFloatOrNull()
-                if (real != null && real > 0 && d.points > 0) { s.setScale(real / d.points, unit); close(); s.pickTool(RTool.MEASURE) } else ctx.toast("Enter a number greater than zero.")
+                if (real != null && real > 0 && d.points > 0 && (real / d.points).isFinite()) { s.setScale(real / d.points, unit, d.page); close(); s.pickTool(RTool.MEASURE) } else ctx.toast("Enter a number greater than zero.")
             }
         }
         is RDialog.EditLine -> {
@@ -456,6 +505,18 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
                 }
             }
         }
+        RDialog.Recover -> AlertDialog(onDismissRequest = {},
+            title = { Text("Recover unsaved edits?") },
+            text = { Text("A recovery draft was saved for this version of the document.") },
+            confirmButton = { TextButton(onClick = { s.recoverEdits() }) { Text("Recover edits") } },
+            dismissButton = { TextButton(onClick = { s.discardRecovery(); close() }) { Text("Discard draft") } })
+        RDialog.UnsavedClose -> AlertDialog(
+            onDismissRequest = close,
+            title = { Text("Save changes before closing?") },
+            text = { Text("This document has unsaved changes.") },
+            confirmButton = { TextButton(onClick = { close(); s.save { Reader.closeTab(s) } }) { Text("Save and close") } },
+            dismissButton = { Row { TextButton(onClick = close) { Text("Cancel") }; TextButton(onClick = { close(); Reader.closeTab(s, discard = true) }) { Text("Discard") } } }
+        )
         is RDialog.Message -> ConfirmDialog(d.title, d.text, "Close", close) {}
     }
 }
