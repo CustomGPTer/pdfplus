@@ -17,13 +17,15 @@ import org.json.JSONObject
 import uk.jj.pdfplus.App
 import uk.jj.pdfplus.data.Library
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.time.Instant
 import kotlin.coroutines.resume
 
-class DriveItem(val id: String, val name: String, val size: Long, val modified: Long, val folder: Boolean)
+class DriveItem(val id: String, val name: String, val size: Long, val modified: Long, val folder: Boolean, val md5: String = "")
 
 /**
  * Google Drive: browse PDFs in folders the user picked (read-only), keep reading state in step between
@@ -105,12 +107,12 @@ object Drive {
         val out = ArrayList<DriveItem>()
         var page: String? = null
         do {
-            val url = "$API/files?q=${enc(q)}&spaces=$spaces&pageSize=500&orderBy=name&fields=${enc("nextPageToken,files(id,name,size,modifiedTime,mimeType)")}" + (page?.let { "&pageToken=${enc(it)}" } ?: "")
+            val url = "$API/files?q=${enc(q)}&spaces=$spaces&pageSize=500&orderBy=name&fields=${enc("nextPageToken,files(id,name,size,modifiedTime,mimeType,md5Checksum)")}" + (page?.let { "&pageToken=${enc(it)}" } ?: "")
             val j = JSONObject(read(open(url, t)))
             val a = j.optJSONArray("files") ?: JSONArray()
             for (i in 0 until a.length()) {
                 val f = a.getJSONObject(i)
-                out.add(DriveItem(f.getString("id"), f.optString("name"), f.optString("size", "0").toLongOrNull() ?: 0, runCatching { Instant.parse(f.optString("modifiedTime")).toEpochMilli() }.getOrDefault(0), f.optString("mimeType") == FOLDER))
+                out.add(DriveItem(f.getString("id"), f.optString("name"), f.optString("size", "0").toLongOrNull() ?: 0, runCatching { Instant.parse(f.optString("modifiedTime")).toEpochMilli() }.getOrDefault(0), f.optString("mimeType") == FOLDER, f.optString("md5Checksum")))
             }
             page = j.optString("nextPageToken").ifEmpty { null }
         } while (page != null && out.size < 5000)
@@ -141,21 +143,30 @@ object Drive {
         out
     }
 
-    private fun download(t: String, id: String, dest: File) {
+    private fun download(t: String, id: String, dest: File, expectedSize: Long = 0L, checksum: String = "") {
         val c = open("$API/files/$id?alt=media", t)
         if (c.responseCode !in 200..299) throw RuntimeException("Google Drive error ${c.responseCode}")
-        val tmp = File(dest.parentFile, dest.name + ".part")
-        c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 16) } }
-        if (dest.exists()) dest.delete()
-        tmp.renameTo(dest)
+        val tmp = File.createTempFile("pdfplus-download-", ".part", dest.parentFile)
+        try {
+            c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 16); o.fd.sync() } }
+            check(tmp.length() > 0L && (expectedSize <= 0L || tmp.length() == expectedSize)) { "Incomplete download" }
+            check(checksum.isEmpty() || digest(tmp, "MD5").equals(checksum, true)) { "Download checksum mismatch" }
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { c.disconnect(); tmp.delete() }
     }
 
     /** Fetches a Drive PDF into Documents/PDF+/Drive (skipped if the same copy is already there). */
     suspend fun fetch(t: String, item: DriveItem): File = withContext(Dispatchers.IO) {
-        val dest = File(driveDir(), item.name.replace('/', '-').let { if (it.endsWith(".pdf", true)) it else "$it.pdf" })
-        if (!dest.exists() || App.prefs.str("driveCopy:${dest.name}") != "${item.id}:${item.modified}") {
-            download(t, item.id, dest)
-            App.prefs.set("driveCopy:${dest.name}", "${item.id}:${item.modified}")
+        val dir = File(driveDir(), item.id.replace(Regex("[^A-Za-z0-9_-]"), "_")).apply { mkdirs() }
+        val name = item.name.replace('/', '-').let { if (it.endsWith(".pdf", true)) it else "$it.pdf" }
+        val key = "driveCopy:${item.id}"
+        val prev = App.prefs.str(key).split('|')
+        val original = File(dir, prev.getOrNull(2)?.takeIf { it.endsWith(".pdf", true) && !it.contains('/') } ?: name)
+        val update = prev.firstOrNull() != item.modified.toString()
+        val dest = if (update && original.exists() && prev.getOrNull(1)?.toLongOrNull() != original.lastModified()) Library.uniqueFile(dir, name) else original
+        if (!dest.exists() || update) {
+            download(t, item.id, dest, item.size, item.md5)
+            App.prefs.set(key, "${item.modified}|${dest.lastModified()}|${dest.name}")
         }
         Library.register(dest); dest
     }
@@ -181,18 +192,42 @@ object Drive {
 
     // ---- Reading state ----
 
-    private fun localState(): JSONObject {
-        val files = JSONObject()
+    private fun digest(file: File, algorithm: String): String {
+        val hash = java.security.MessageDigest.getInstance(algorithm)
+        java.security.DigestInputStream(file.inputStream(), hash).use { input ->
+            val data = ByteArray(65536)
+            while (input.read(data) >= 0) { }
+        }
+        return hash.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun stateKey(file: uk.jj.pdfplus.data.PdfFile): String? {
+        val original = File(file.path)
+        if (original.parentFile?.parentFile == driveDir()) return "drive:" + original.parentFile!!.name
+        if (!original.isFile || !original.canRead()) return null
+        val key = "stateIdentity:" + original.path
+        val stamp = "${original.length()}:${original.lastModified()}:"
+        val cache = App.prefs.str(key)
+        if (cache.startsWith(stamp)) return "sha256:" + cache.removePrefix(stamp)
+        val hash = runCatching { digest(original, "SHA-256") }.getOrNull() ?: return null
+        App.prefs.set(key, stamp + hash)
+        return "sha256:$hash"
+    }
+
+    private fun localState(remote: JSONObject): JSONObject {
+        val files = remote.optJSONObject("files") ?: JSONObject()
         val marks = App.db.allBookmarks().groupBy { it.path }
         for (f in App.db.everyFile()) {
-            if (f.source == "private" || (f.lastOpened == 0L && !f.favourite && f.tags.isEmpty() && marks[f.path] == null)) continue
+            if (f.source !in setOf("phone", "drive") || (f.lastOpened == 0L && !f.favourite && f.tags.isEmpty() && marks[f.path] == null)) continue
             val o = JSONObject().put("opened", f.lastOpened).put("page", f.lastPage).put("zoom", f.zoom.toDouble()).put("fav", f.favourite)
                 .put("tags", f.tags).put("colour", f.colourMode).put("view", f.viewMode)
             val b = JSONArray()
             marks[f.path]?.forEach { b.put(JSONObject().put("page", it.page).put("label", it.label).put("created", it.created)) }
             o.put("marks", b)
-            val old = files.optJSONObject(f.name)
-            if (old == null || old.optLong("opened") < f.lastOpened) files.put(f.name, o)
+            val key = stateKey(f) ?: continue
+            o.put("name", f.name)
+            val old = files.optJSONObject(key)
+            if (old == null || old.optLong("opened") <= f.lastOpened) files.put(key, o)
         }
         val p = App.prefs
         val settings = JSONObject().put("theme", p.theme).put("dark", p.darkMode).put("viewMode", p.viewMode).put("colourMode", p.colourMode)
@@ -202,10 +237,12 @@ object Drive {
 
     private fun applyState(remote: JSONObject) {
         val files = remote.optJSONObject("files") ?: JSONObject()
-        val byName = App.db.everyFile().filter { it.source != "private" }.groupBy { it.name }
+        val byName = App.db.everyFile().filter { it.source in setOf("phone", "drive") }.groupBy { it.name }
         for (name in files.keys()) {
             val r = files.getJSONObject(name)
-            for (f in byName[name] ?: continue) {
+            val matches = byName[r.optString("name", name)].orEmpty()
+            val candidates = if (r.has("name")) matches.filter { stateKey(it) == name } else listOfNotNull(matches.singleOrNull())
+            for (f in candidates) {
                 if (r.optLong("opened") > f.lastOpened) {
                     App.db.savePosition(f.path, r.optInt("page"), r.optDouble("zoom", 1.0).toFloat())
                     App.db.setFavourite(f.path, r.optBoolean("fav"))
@@ -213,9 +250,9 @@ object Drive {
                     App.db.saveViewPrefs(f.path, r.optString("colour"), r.optInt("view", -1))
                     App.db.setOpened(f.path, r.optLong("opened"))
                 }
-                val have = App.db.bookmarks(f.path).map { it.page }.toSet()
+                val have = App.db.bookmarks(f.path).map { it.page to it.label }.toMutableSet()
                 val m = r.optJSONArray("marks") ?: continue
-                for (i in 0 until m.length()) { val b = m.getJSONObject(i); if (b.optInt("page") !in have) App.db.addBookmark(f.path, b.optInt("page"), b.optString("label"), b.optLong("created")) }
+                for (i in 0 until m.length()) { val b = m.getJSONObject(i); if (have.add(b.optInt("page") to b.optString("label"))) App.db.addBookmark(f.path, b.optInt("page"), b.optString("label"), b.optLong("created")) }
             }
         }
         val s = remote.optJSONObject("settings") ?: return
@@ -229,8 +266,9 @@ object Drive {
 
     private fun syncState(t: String) {
         val existing = list(t, "name='$STATE_FILE'", "appDataFolder").firstOrNull()
-        if (existing != null) runCatching { applyState(JSONObject(read(open("$API/files/${existing.id}?alt=media", t)))) }
-        val body = localState().toString().toByteArray()
+        val remote = if (existing == null) JSONObject() else JSONObject(read(open("$API/files/${existing.id}?alt=media", t)))
+        applyState(remote)
+        val body = localState(remote).toString().toByteArray()
         upload(t, existing?.id, STATE_FILE, "appDataFolder", "application/json", { body.inputStream() }, body.size.toLong())
     }
 
@@ -243,26 +281,42 @@ object Drive {
             c.outputStream.use { it.write(JSONObject().put("name", SYNC_FOLDER).put("mimeType", FOLDER).toString().toByteArray()) }
             folder = JSONObject(read(c)).getString("id")
         }
-        val remote = list(t, "'$folder' in parents and mimeType='application/pdf' and trashed=false").associateBy { it.name }
+        val remoteItems = list(t, "'$folder' in parents and mimeType='application/pdf' and trashed=false")
+        check(remoteItems.groupBy { it.name }.values.none { it.size > 1 }) { "Duplicate filenames in the synced Drive folder. Rename the duplicates before syncing." }
+        val remote = remoteItems.associateBy { it.name }
         val local = (syncedDir().listFiles() ?: emptyArray()).filter { it.isFile && it.name.endsWith(".pdf", true) }.associateBy { it.name }
         var moved = 0
+        val conflicts = ArrayList<String>()
+        fun baseline(name: String) = "syncBaseline:$folder:$name"
+        fun remember(name: String, localTime: Long, remoteTime: Long) = App.prefs.set(baseline(name), "$localTime|$remoteTime")
         for ((name, f) in local) {
             val r = remote[name]
+            val last = App.prefs.str(baseline(name)).split('|')
+            val localChanged = last.getOrNull(0)?.toLongOrNull() != f.lastModified()
+            val remoteChanged = r != null && last.getOrNull(1)?.toLongOrNull() != r.modified
+            if (r != null && localChanged && remoteChanged) {
+                if (r.md5.isNotEmpty() && digest(f, "MD5").equals(r.md5, true)) remember(name, f.lastModified(), r.modified)
+                else conflicts.add(name)
+                continue
+            }
             when {
-                r == null || f.lastModified() > r.modified + 3000 -> {
+                r == null || (localChanged && !remoteChanged) -> {
                     status.value = "Uploading $name"
                     val id = upload(t, r?.id, name, folder, "application/pdf", { f.inputStream() }, f.length())
                     // adopt Drive's timestamp so the two copies read as identical next time
-                    runCatching { JSONObject(read(open("$API/files/$id?fields=modifiedTime", t))).optString("modifiedTime").let { f.setLastModified(Instant.parse(it).toEpochMilli()) } }
+                    val remoteTime = Instant.parse(JSONObject(read(open("$API/files/$id?fields=modifiedTime", t))).getString("modifiedTime")).toEpochMilli()
+                    f.setLastModified(remoteTime); remember(name, f.lastModified(), remoteTime)
                     moved++
                 }
-                r.modified > f.lastModified() + 3000 -> { status.value = "Downloading $name"; download(t, r.id, f); f.setLastModified(r.modified); Library.register(f); moved++ }
+                remoteChanged && !localChanged -> { status.value = "Downloading $name"; download(t, r.id, f, r.size, r.md5); f.setLastModified(r.modified); remember(name, f.lastModified(), r.modified); Library.register(f); moved++ }
+                else -> remember(name, f.lastModified(), r.modified)
             }
         }
         for ((name, r) in remote) if (name !in local) {
             status.value = "Downloading $name"
-            val f = File(syncedDir(), name); download(t, r.id, f); f.setLastModified(r.modified); Library.register(f); moved++
+            val f = File(syncedDir(), name.replace('/', '-')); download(t, r.id, f, r.size, r.md5); f.setLastModified(r.modified); remember(name, f.lastModified(), r.modified); Library.register(f); moved++
         }
+        check(conflicts.isEmpty()) { "Both copies differ: ${conflicts.joinToString()}. Neither copy was overwritten." }
         return moved
     }
 

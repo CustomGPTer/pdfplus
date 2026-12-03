@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -44,10 +45,9 @@ object Library {
                         walk(Environment.getExternalStorageDirectory(), excluded, found, 0)
                     } else {
                         // Without the all-files permission only the app's own output folder is visible.
-                        App.outputDir().listFiles()?.filter { it.isFile && it.name.endsWith(".pdf", true) }
-                            ?.forEach { found.add(PdfFile(it.absolutePath, it.name, it.length(), it.lastModified())) }
+                        walk(App.outputDir(), App.prefs.excludedFolders, found, 0)
                     }
-                    App.db.upsertScanned(found, "phone")
+                    App.db.upsertScanned(found, "phone", hasAllFilesAccess())
                     val priv = App.privateDir().listFiles()?.filter { it.isFile }?.map { PdfFile(it.absolutePath, it.name, it.length(), it.lastModified()) } ?: emptyList()
                     App.db.upsertScanned(priv, "private")
                 }
@@ -107,9 +107,11 @@ object Library {
             if (f.size > 300L * 1024 * 1024) { App.db.setIndexed(f.path); return }
             val d = PdfDoc.open(f.path)
             try {
+                if (!d.copyAllowed) { App.db.setIndexed(f.path); return }
                 val n = minOf(d.pageCount, 1500)
                 var chars = 0
                 for (i in 0 until n) {
+                    if (!App.prefs.indexText) return
                     val t = d.pageText(i).trim()
                     if (t.isNotEmpty()) { pages.add(i to t); chars += t.length }
                     if (chars > 6_000_000) break
@@ -117,7 +119,19 @@ object Library {
             } finally { d.close() }
         } catch (_: Throwable) {
         }
-        App.db.indexPages(f.path, pages)
+        App.db.indexPages(f.path, pages, f.mtime)
+    }
+
+    fun resetIndex(rebuild: Boolean) {
+        App.prefs.indexText = false
+        App.instance.scope.launch {
+            indexJob?.cancelAndJoin()
+            withContext(Dispatchers.IO) { App.db.clearSearchIndex() }
+            status.value = ""
+            changed()
+            App.prefs.indexText = rebuild
+            if (rebuild) startIndexing()
+        }
     }
 
     // ---- Thumbnails ----
@@ -166,8 +180,7 @@ object Library {
     fun rename(f: PdfFile, newName: String): Boolean {
         val clean = newName.trim().replace('/', '-').let { if (it.endsWith(".pdf", true)) it else "$it.pdf" }
         val target = File(File(f.path).parentFile, clean)
-        if (target.exists() || !File(f.path).renameTo(target)) return false
-        App.db.rename(f.path, target.absolutePath, target.name); changed(); return true
+        return relocate(f, target, f.source)
     }
 
     fun delete(f: PdfFile): Boolean {
@@ -176,24 +189,49 @@ object Library {
         return ok
     }
 
-    fun moveTo(f: PdfFile, dir: File): Boolean {
-        val src = File(f.path)
-        val dest = uniqueFile(dir, src.name)
-        return try {
-            if (!src.renameTo(dest)) { src.copyTo(dest); src.delete() }
-            App.db.rename(f.path, dest.absolutePath, dest.name); changed(); true
-        } catch (_: Exception) { dest.delete(); false }
+    fun moveTo(f: PdfFile, dir: File): Boolean =
+        relocate(f, uniqueFile(dir, File(f.path).name), f.source)
+
+    fun setPrivate(f: PdfFile, private: Boolean): Boolean {
+        val dir = if (private) App.privateDir() else App.outputDir()
+        return relocate(f, uniqueFile(dir, File(f.path).name), if (private) "private" else "phone")
     }
 
-    /** Moves a file into the app's private folder (hidden from other apps) or back out to Documents/PDF+. */
-    fun setPrivate(f: PdfFile, private: Boolean): Boolean {
-        val src = File(f.path)
-        val dest = uniqueFile(if (private) App.privateDir() else App.outputDir(), src.name)
+    private fun relocate(f: PdfFile, destination: File, source: String): Boolean {
+        val original = File(f.path)
+        if (destination.exists() || !original.isFile) return false
+        val db = App.db.writableDatabase
+        val temporary = runCatching { File.createTempFile(".pdfplus-move-", ".part", destination.parentFile) }.getOrNull() ?: return false
+        var published = false
+        var removedOriginal = false
         return try {
-            src.copyTo(dest); src.delete()
-            App.db.rename(f.path, dest.absolutePath, dest.name)
-            App.db.setSource(dest.absolutePath, if (private) "private" else "phone")
-            changed(); true
-        } catch (_: Exception) { dest.delete(); false }
+            val initialTime = original.lastModified()
+            val digest = MessageDigest.getInstance("SHA-256")
+            java.security.DigestInputStream(original.inputStream(), digest).use { input ->
+                temporary.outputStream().use { output -> input.copyTo(output); output.fd.sync() }
+            }
+            val expected = digest.digest()
+            java.security.DigestInputStream(temporary.inputStream(), digest).use { input ->
+                val bytes = ByteArray(65536)
+                while (input.read(bytes) >= 0) { }
+            }
+            check(expected.contentEquals(digest.digest()) && original.lastModified() == initialTime && original.length() == temporary.length())
+            db.beginTransaction()
+            try {
+                java.nio.file.Files.move(temporary.toPath(), destination.toPath())
+                published = true
+                App.db.rename(f.path, destination.path, destination.name)
+                App.db.setSource(destination.path, source)
+                App.db.refreshAfterSave(destination.path, destination.length(), destination.lastModified(), f.pages)
+                check(original.lastModified() == initialTime && original.delete())
+                removedOriginal = true
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+            changed()
+            true
+        } catch (_: Exception) {
+            if (published && !removedOriginal && original.exists()) destination.delete()
+            false
+        } finally { temporary.delete() }
     }
 }

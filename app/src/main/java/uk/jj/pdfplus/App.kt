@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -24,8 +25,14 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(this)
         prefs = Prefs(getSharedPreferences("settings", Context.MODE_PRIVATE))
         db = Db(this)
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // Only reclaim abandoned output after a grace period, never an active job.
+            val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+            outputDir().listFiles()?.filter { it.isDirectory && File(it, ".pdfplus-incomplete").isFile && it.name.matches(Regex("""\.pdfplus-job-[0-9]+""")) && it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+        }
         File(cacheDir, "work").apply { deleteRecursively(); mkdirs() }
     }
 

@@ -33,6 +33,7 @@ object Office {
     fun toDocx(input: String, out: String, password: String? = null, progress: (Int, Int) -> Unit = { _, _ -> }) {
         val d = PdfDoc.open(input, password)
         try {
+            require(d.copyAllowed) { "This PDF restricts copying" }
             val body = StringBuilder()
             for (i in 0 until d.pageCount) {
                 progress(i, d.pageCount)
@@ -87,6 +88,7 @@ object Office {
     fun toXlsx(input: String, out: String, password: String? = null, progress: (Int, Int) -> Unit = { _, _ -> }) {
         val d = PdfDoc.open(input, password)
         try {
+            require(d.copyAllowed) { "This PDF restricts copying" }
             val sheets = ArrayList<String>()
             for (i in 0 until d.pageCount) {
                 progress(i, d.pageCount)

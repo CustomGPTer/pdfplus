@@ -82,13 +82,14 @@ object DigitalId {
         }
 
         override fun sign(stm: FitzInputStream): ByteArray {
-            val data = stm.readBytes()
+            val signedBytes = java.io.ByteArrayOutputStream()
             val algorithm = if (id.key.algorithm.equals("EC", true)) "SHA256withECDSA" else "SHA256withRSA"
-            val gen = CMSSignedDataGenerator()
+            val gen = org.bouncycastle.cms.CMSSignedDataStreamGenerator()
             val contentSigner = JcaContentSignerBuilder(algorithm).build(id.key)
             gen.addSignerInfoGenerator(JcaSignerInfoGeneratorBuilder(JcaDigestCalculatorProviderBuilder().build()).build(contentSigner, id.cert))
             gen.addCertificates(JcaCertStore(id.chain))
-            return gen.generate(CMSProcessableByteArray(data), false).encoded
+            gen.open(signedBytes, false).use { SignatureInput(stm).copyTo(it) }
+            return signedBytes.toByteArray()
         }
 
         override fun maxDigest(): Int = 16384

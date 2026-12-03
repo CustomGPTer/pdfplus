@@ -19,12 +19,14 @@ import uk.jj.pdfplus.Mu
 import uk.jj.pdfplus.data.Library
 import uk.jj.pdfplus.pdf.AnnotInfo
 import uk.jj.pdfplus.pdf.Editor
+import uk.jj.pdfplus.pdf.EditRecovery
 import uk.jj.pdfplus.pdf.ImageHit
 import uk.jj.pdfplus.pdf.LinkInfo
 import uk.jj.pdfplus.pdf.NeedsPassword
 import uk.jj.pdfplus.pdf.PdfDoc
 import uk.jj.pdfplus.pdf.TextLineInfo
 import uk.jj.pdfplus.pdf.WidgetInfo
+import uk.jj.pdfplus.ui.printPdf
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -52,19 +54,23 @@ sealed class RDialog {
     class FieldText(val w: WidgetInfo) : RDialog()
     class FieldChoice(val w: WidgetInfo) : RDialog()
     class SignatureField(val w: WidgetInfo) : RDialog()
-    class Calibrate(val points: Float) : RDialog()
+    class Calibrate(val page: Int, val points: Float) : RDialog()
     class EditLine(val line: TextLineInfo) : RDialog()
     class Picture(val hit: ImageHit) : RDialog()
     class StampPick(val page: Int, val x: Float, val y: Float) : RDialog()
     class CertSign(val page: Int, val rect: RectF, val existing: Int = -1) : RDialog()
     class Message(val title: String, val text: String) : RDialog()
+    object UnsavedClose : RDialog()
+    object Recover : RDialog()
 }
 
 class Selection(val page: Int, val quads: List<FloatArray>, val a: FloatArray, val b: FloatArray)
 
 /** One open document (a tab). Holds the engine handle, the page view and everything the toolbars change. */
 class Session(val path: String, private val scope: CoroutineScope) : PdfViewListener {
+    var startEditing = false
     val name: String get() = File(path).name
+    val isPrivate: Boolean get() = runCatching { File(path).canonicalPath.startsWith(App.privateDir().canonicalPath + File.separator) }.getOrDefault(true)
     var doc by mutableStateOf<PdfDoc?>(null)
     var loading by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
@@ -97,17 +103,26 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     var pendingLabel = ""
 
     // measuring
-    var unitsPerPoint by mutableFloatStateOf(25.4f / 72f)
-    var unit by mutableStateOf("mm")
+    private fun pageScale(p: Int): Pair<Float, String> {
+        val saved = App.prefs.str("scale:$path:page:$p", App.prefs.str("scale:$path"))
+        return (saved.substringBefore('|').toFloatOrNull() ?: (25.4f / 72f)) to saved.substringAfter('|', "mm")
+    }
+    val unitsPerPoint get() = pageScale(page).first
+    val unit get() = pageScale(page).second
 
     // search
     var searchQuery by mutableStateOf("")
+    var caseSensitive by mutableStateOf(false)
+    var wholeWord by mutableStateOf(false)
     var searchHits by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
     var searchIndex by mutableIntStateOf(-1)
     var searching by mutableStateOf(false)
     private var searchJob: Job? = null
     private var password: String? = null
     private var startPage = 0
+    private var savedViewport: FloatArray? = null
+    private var recoveryFile: File? = null
+    private var recoveryJob: Job? = null
 
     fun open(pw: String? = null, atPage: Int = -1) {
         loading = true; error = null
@@ -123,19 +138,31 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
                 doc = d; pageCount = d.pageCount
                 startPage = (if (atPage >= 0) atPage else file?.lastPage ?: 0).coerceIn(0, maxOf(0, d.pageCount - 1))
                 page = startPage
+                savedViewport = if (atPage < 0) App.prefs.str("viewport:$path").split('|').mapNotNull(String::toFloatOrNull).toFloatArray().takeIf { it.size == 4 && it[0].toInt() == startPage } else null
                 if (file != null) {
                     if (file.viewMode >= 0) viewMode = file.viewMode
                     if (file.colourMode.isNotEmpty()) colourMode = file.colourMode
                 }
-                App.prefs.str("scale:$path").split('|').let { if (it.size == 2) { it[0].toFloatOrNull()?.let { v -> unitsPerPoint = v; unit = it[1] } } }
                 withContext(Dispatchers.IO) { App.db.markOpened(path); if (file?.pages != d.pageCount) App.db.setPages(path, d.pageCount) }
                 Library.changed()
-                loading = false; dialog = null
+                recoveryFile = EditRecovery.fileFor(path)
+                loading = false
+                dialog = when {
+                    recoveryFile?.isFile == true -> RDialog.Recover
+                    withContext(Mu) { d.pdf?.wasRepaired() == true } -> RDialog.Message("Recovered PDF", "PDF+ rebuilt the damaged file index. Use Save a copy to keep a repaired document.")
+                    else -> null
+                }
                 view?.let { attach(it) }
             } catch (e: NeedsPassword) {
                 loading = false; dialog = RDialog.Password(pw != null)
             } catch (e: Throwable) {
-                loading = false; error = "This file could not be opened. It may be damaged or not a PDF."
+                loading = false
+                error = when {
+                    !File(path).exists() -> "This file has moved or is no longer available."
+                    !File(path).canRead() -> "Access has changed. Open the PDF again from Files."
+                    File(path).length() == 0L -> "The file is empty. Download or export the PDF again."
+                    else -> "The PDF could not be opened or repaired. Try another copy of the original."
+                }
             }
         }
     }
@@ -147,7 +174,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         val d = doc ?: return
         v.mode = viewMode
         applyColours()
-        if (v.doc !== d) v.setDocument(d, page)
+        if (v.doc !== d) { v.setDocument(d, page); savedViewport?.takeIf { it[0].toInt() == page }?.let { v.restoreViewport(it) } }
         applyTool()
     }
 
@@ -191,7 +218,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     fun edit(page: Int = -1, structure: Boolean = false, block: (PdfDoc) -> Unit) {
         val d = doc ?: return
         scope.launch {
-            withContext(Mu) { runCatching { block(d) } }
+            val result = withContext(Mu) { runCatching { block(d) } }
+            if (result.isFailure) toast = "The document could not be edited. Your existing changes have been kept."
             afterChange(page, structure)
         }
     }
@@ -208,22 +236,47 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         if (structure) { withContext(Mu) { d.structureChanged() }; pageCount = d.pageCount }
         view?.refresh(page, structure)
         changeTick++
+        recoveryJob?.cancel()
+        val journal = recoveryFile
+        if (unsaved && journal != null) recoveryJob = scope.launch {
+            kotlinx.coroutines.delay(1500)
+            val recorded = withContext(Mu) { runCatching { if (doc === d && d.hasChanges) EditRecovery.record(d, journal) }.isSuccess }
+            if (!recorded) toast = "Could not save a recovery draft. Save your work manually."
+        } else if (!unsaved) journal?.delete()
     }
 
-    fun undo() = edit { it.undo() }
-    fun redo() = edit { it.redo() }
+    fun recoverEdits() {
+        val journal = recoveryFile ?: return
+        val d = doc ?: return
+        scope.launch {
+            val recovered = withContext(Mu) { runCatching { d.recoverEdits(journal) }.isSuccess }
+            if (recovered) { dialog = null; afterChange(structure = true); toast = "Edits recovered. Review and save your PDF." }
+            else dialog = RDialog.Message("Recovery unavailable", "This draft does not match the current document revision.")
+        }
+    }
 
-    fun save(then: () -> Unit = {}) {
-        val d = doc ?: return then()
+    fun discardRecovery() { recoveryJob?.cancel(); recoveryFile?.delete() }
+
+    fun undo() = edit(structure = true) { it.undo() }
+    fun redo() = edit(structure = true) { it.redo() }
+
+    fun save(failed: () -> Unit = {}, then: () -> Unit = {}) {
+        val d = doc ?: return failed()
         view?.commitInk()
         scope.launch {
-            val ok = withContext(Mu) { runCatching { if (d.hasChanges) d.save(); true }.getOrDefault(false) }
+            val result = withContext(Mu) { runCatching { val changed = d.hasChanges; if (changed) d.save(); changed } }
+            val ok = result.isSuccess
             if (ok) {
                 unsaved = false
-                withContext(Dispatchers.IO) { val f = File(path); App.db.ensure(path, f.name, f.length(), f.lastModified()) }
+                if (result.getOrDefault(false)) {
+                    discardRecovery()
+                    recoveryFile = EditRecovery.fileFor(path)
+                    withContext(Dispatchers.IO) { val f = File(path); App.db.refreshAfterSave(path, f.length(), f.lastModified(), d.pageCount) }
+                    Library.changed(); Library.startIndexing()
+                }
                 pageCount = d.pageCount
-            } else toast = "Could not save to this location. Use Save a copy."
-            then()
+                then()
+            } else { toast = "Could not save to this location. Use Save a copy."; failed() }
         }
     }
 
@@ -233,7 +286,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         scope.launch {
             val ok = withContext(Mu) {
                 runCatching {
-                    if (flatten) { val tmp = App.workFile("flatten.pdf"); d.saveAs(tmp.absolutePath); uk.jj.pdfplus.pdf.PdfTools.flatten(tmp.absolutePath, target.absolutePath); tmp.delete() }
+                    if (flatten) { val tmp = File.createTempFile("flatten-", ".pdf", App.instance.cacheDir); try { d.saveAs(tmp.path); uk.jj.pdfplus.pdf.PdfTools.flatten(tmp.path, target.path, password) } finally { tmp.delete() } }
                     else d.saveAs(target.absolutePath)
                     true
                 }.getOrDefault(false)
@@ -243,18 +296,24 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         }
     }
 
-    fun close() {
+    fun close(then: () -> Unit = {}) {
+        searchJob?.cancel()
         savePosition()
         val d = doc; doc = null; view?.setDocument(null); view = null
-        if (d != null) scope.launch(Mu) { runCatching { d.close() } }
+        if (d != null) scope.launch { withContext(Mu) { runCatching { d.close() } }; then() } else then()
     }
 
     fun savePosition() {
         val p = page; val z = view?.zoom ?: 1f
+        view?.viewport()?.let { savedViewport = it; App.prefs.set("viewport:$path", it.joinToString("|")) }
         scope.launch(Dispatchers.IO) { App.db.savePosition(path, p, z) }
     }
 
     fun goTo(p: Int) { view?.scrollToPage(p.coerceIn(0, maxOf(0, pageCount - 1))) }
+
+    fun printFrom(context: android.content.Context) {
+        if (doc?.printAllowed == true) context.printPdf(File(path), password, pageCount)
+    }
 
     // ---- search ----
 
@@ -262,7 +321,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         searchJob?.cancel()
         searchQuery = q
         val d = doc
-        if (q.length < 2 || d == null) { searchHits = emptyList(); searchIndex = -1; view?.hits = emptyMap(); view?.currentHit = null; searching = false; return }
+        searchHits = emptyList(); searchIndex = -1; view?.hits = emptyMap(); view?.currentHit = null
+        if (q.isEmpty() || d == null) { searching = false; return }
         searching = true
         searchJob = scope.launch {
             val all = HashMap<Int, List<List<FloatArray>>>()
@@ -270,7 +330,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
             val order = (page until pageCount) + (0 until page)
             var shown = false
             for (i in order) {
-                val h = withContext(Mu) { d.search(i, q) }
+                val h = withContext(Mu) { runCatching { d.search(i, q, caseSensitive, wholeWord) }.getOrDefault(emptyList()) }
                 if (h.isNotEmpty()) {
                     all[i] = h
                     for (k in h.indices) flat.add(i to k)
@@ -298,12 +358,14 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
 
     // ---- measuring ----
 
-    fun fmt(points: Float): String = String.format(Locale.UK, if (unit == "m" || unit == "ft") "%.3f %s" else "%.1f %s", points * unitsPerPoint, unit)
-    fun fmtArea(sqPoints: Float): String = String.format(Locale.UK, "%.2f %s²", sqPoints * unitsPerPoint * unitsPerPoint, unit)
-
-    fun setScale(upp: Float, u: String) {
-        unitsPerPoint = upp; unit = u
-        App.prefs.set("scale:$path", "$upp|$u")
+    private fun fmt(points: Float, p: Int, area: Boolean = false): String {
+        val (factor, unit) = pageScale(p)
+        return if (area) String.format(Locale.UK, "%.2f %s²", points * factor * factor, unit)
+        else String.format(Locale.UK, "%.3f %s", points * factor, unit)
+    }
+    fun setScale(upp: Float, u: String, p: Int = page) {
+        require(upp.isFinite() && upp > 0)
+        App.prefs.set("scale:$path:page:$p", "$upp|$u")
     }
 
     fun finishPoints() {
@@ -319,10 +381,10 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
             for (i in 0 until n) { val j = (i + 1) % n; area += pts[i * 2] * pts[j * 2 + 1] - pts[j * 2] * pts[i * 2 + 1] }
             area = abs(area) / 2f
             len += hypot(pts[0] - pts[pts.size - 2], pts[1] - pts[pts.size - 1])
-            val label = "Area ${fmtArea(area)}, perimeter ${fmt(len)}"
+            val label = "Area ${fmt(area, p, true)}, perimeter ${fmt(len, p)}"
             edit(p) { it.addPoly(p, pts, true, shapeColor, 1.5f, label); it.addFreeText(p, labelRect(pts), label, 9f, shapeColor) }
         } else {
-            val label = "Length ${fmt(len)}"
+            val label = "Length ${fmt(len, p)}"
             edit(p) { it.addPoly(p, pts, false, shapeColor, 1.5f, label); it.addFreeText(p, labelRect(pts), label, 9f, shapeColor) }
         }
     }
@@ -350,6 +412,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     }
 
     suspend fun selectionText(): String {
+        if (doc?.copyAllowed != true) return ""
         val s = selection ?: return ""
         return read { it.selectionText(s.page, s.a[0], s.a[1], s.b[0], s.b[1]) }.orEmpty()
     }
@@ -401,8 +464,8 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
         when (tool) {
             RTool.LINE -> edit(page) { it.addLine(page, ax, ay, bx, by, false, c, w) }
             RTool.ARROW -> edit(page) { it.addLine(page, ax, ay, bx, by, true, c, w) }
-            RTool.MEASURE -> { val label = fmt(hypot(bx - ax, by - ay)); edit(page) { it.addLine(page, ax, ay, bx, by, false, c, 1.2f, label) } }
-            RTool.CALIBRATE -> dialog = RDialog.Calibrate(hypot(bx - ax, by - ay))
+            RTool.MEASURE -> { val label = fmt(hypot(bx - ax, by - ay), page); edit(page) { it.addLine(page, ax, ay, bx, by, false, c, 1.2f, label) } }
+            RTool.CALIBRATE -> dialog = RDialog.Calibrate(page, hypot(bx - ax, by - ay))
             RTool.CALLOUT -> dialog = RDialog.TextBox(page, RectF(bx, by - 18f, bx + 170f, by + 18f), floatArrayOf(ax, ay))
             else -> {}
         }
@@ -435,6 +498,7 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
     override fun onAnnotResized(a: AnnotInfo, rect: RectF) = edit(a.page) { it.resizeAnnot(a.page, a.index, rect) }
 
     override fun onWidget(w: WidgetInfo) {
+        if ((w.kind != "signature" || !w.signed) && (w.readOnly || doc?.formAllowed != true)) { toast = "This field is read-only."; return }
         when (w.kind) {
             "text" -> dialog = RDialog.FieldText(w)
             "check", "radio" -> edit(w.page) { it.toggleWidget(w.page, w.index) }
@@ -455,22 +519,50 @@ object Reader {
     fun open(path: String, page: Int = -1) {
         val existing = sessions.firstOrNull { it.path == path }
         if (existing != null) { current = existing; if (page >= 0) existing.goTo(page); return }
-        if (sessions.size >= 6) closeTab(sessions.first())
+        if (sessions.size >= 6) { current?.toast = "Close a document tab before opening another (maximum six)."; return }
         val s = Session(path, App.instance.scope)
         sessions.add(s); current = s
         s.open(atPage = page)
     }
 
-    fun closeTab(s: Session) {
+    fun closeTab(s: Session, discard: Boolean = false, finished: () -> Unit = {}) {
         val finish = {
-            s.close(); sessions.remove(s)
-            if (current === s) current = sessions.lastOrNull()
+            s.close {
+                sessions.remove(s)
+                if (current === s) current = sessions.lastOrNull()
+                finished()
+            }
         }
-        if (s.unsaved && App.prefs.autoSave) s.save { finish() } else finish()
+        s.view?.commitInk()
+        App.instance.scope.launch {
+            val changed = s.read { it.hasChanges } ?: false
+            if (changed && !discard) {
+                if (App.prefs.autoSave) s.save(then = finish)
+                else { current = s; s.dialog = RDialog.UnsavedClose }
+            } else { if (discard) s.discardRecovery(); finish() }
+        }
+    }
+
+    fun saveAndClose(tabs: List<Session>) {
+        fun next(index: Int) {
+            val tab = tabs.getOrNull(index) ?: return
+            if (tab !in sessions) return next(index + 1)
+            if (tab.loading) { current = tab; tab.toast = "Wait for this document to finish opening."; return }
+            val close = { closeTab(tab, finished = { next(index + 1) }) }
+            if (tab.doc == null) close() else tab.save(failed = { current = tab }, then = close)
+        }
+        next(0)
+    }
+
+    /** Save open edits and close the native handle before a file is renamed, moved or deleted. */
+    fun prepareFileOperation(path: String, finished: () -> Unit) {
+        val s = sessions.firstOrNull { it.path == path } ?: return finished()
+        val close = { s.close { sessions.remove(s); if (current === s) current = sessions.lastOrNull(); finished() } }
+        if (s.doc == null) close() else s.save(then = close)
     }
 
     /** Leave the reader but keep tabs open. */
-    fun hide() { current?.let { if (it.unsaved && App.prefs.autoSave) it.save(); it.savePosition() }; current = null }
+    fun hide() { current?.let { it.view?.commitInk(); if (App.prefs.autoSave && it.doc != null) it.save(); it.savePosition() }; current = null }
 
-    fun saveAll() { for (s in sessions) { if (s.unsaved && App.prefs.autoSave) s.save(); s.savePosition() } }
+    fun saveAll() { for (s in sessions) { s.view?.commitInk(); if (App.prefs.autoSave && s.doc != null) s.save(); s.savePosition() } }
 }

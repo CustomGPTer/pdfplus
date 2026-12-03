@@ -42,6 +42,8 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     var session: Session? = null
     private var page = 0
     private var index = 0
+    private var chunkEnd = 0
+    private var chunkStart = 0
     private var paras: List<Para> = emptyList()
     private var stopped = true
 
@@ -53,7 +55,13 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     init {
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
-            override fun onDone(id: String?) { scope.launch { if (!stopped) { index++; speakCurrent() } } }
+            override fun onDone(id: String?) { scope.launch {
+                if (!stopped && id == "p$page-$index-$chunkStart") {
+                    chunkStart = chunkEnd
+                    if (chunkStart >= (paras.getOrNull(index)?.text?.length ?: 0)) { index++; chunkStart = 0 }
+                    speakCurrent()
+                }
+            } }
             @Deprecated("Deprecated in Java") override fun onError(id: String?) { scope.launch { speaking = false } }
         })
     }
@@ -80,7 +88,7 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     fun sample() { tts.speak("This is how this voice sounds when it reads your document.", TextToSpeech.QUEUE_FLUSH, null, "sample") }
 
     fun start(s: Session, fromPage: Int) {
-        session = s; page = fromPage; index = 0; stopped = false; speaking = true
+        session = s; page = fromPage; index = 0; chunkStart = 0; stopped = false; speaking = true
         scope.launch { loadPage(); speakCurrent() }
     }
 
@@ -102,13 +110,20 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
         val p = paras[index]
         s.view?.speakRect = page to RectF(p.rect)
         if (s.page != page) s.view?.scrollToPage(page, yPoints = p.rect.top)
-        tts.speak(p.text.take(3900), TextToSpeech.QUEUE_FLUSH, null, "p$page-$index")
+        val limit = minOf(3900, TextToSpeech.getMaxSpeechInputLength()).coerceAtLeast(2)
+        chunkEnd = (chunkStart + limit).coerceAtMost(p.text.length)
+        if (chunkEnd < p.text.length) {
+            val space = p.text.lastIndexOf(' ', chunkEnd - 1)
+            if (space > chunkStart) chunkEnd = space + 1
+            else if (Character.isHighSurrogate(p.text[chunkEnd - 1])) chunkEnd--
+        }
+        tts.speak(p.text.substring(chunkStart, chunkEnd), TextToSpeech.QUEUE_FLUSH, null, "p$page-$index-$chunkStart")
         speaking = true
     }
 
     fun pause() { stopped = true; speaking = false; tts.stop() }
     fun resume() { stopped = false; scope.launch { speakCurrent() } }
-    fun skip(delta: Int) { tts.stop(); index += delta; stopped = false; scope.launch { speakCurrent() } }
+    fun skip(delta: Int) { tts.stop(); index += delta; chunkStart = 0; stopped = false; scope.launch { speakCurrent() } }
     fun stop() { stopped = true; speaking = false; tts.stop(); session?.view?.speakRect = null; session = null }
     fun shutdown() { runCatching { tts.stop(); tts.shutdown() } }
 }
@@ -116,40 +131,50 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
 // ---------------- OCR ----------------
 
 object Ocr {
-    private suspend fun recognise(bmp: android.graphics.Bitmap): List<Triple<String, android.graphics.Rect, Unit>> =
+    val scripts = listOf("Latin", "Chinese", "Devanagari", "Japanese", "Korean")
+
+    private fun client(script: String) = when (script) {
+        "Chinese" -> TextRecognition.getClient(com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions.Builder().build())
+        "Devanagari" -> TextRecognition.getClient(com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions.Builder().build())
+        "Japanese" -> TextRecognition.getClient(com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions.Builder().build())
+        "Korean" -> TextRecognition.getClient(com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions.Builder().build())
+        else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    private suspend fun recognise(client: com.google.mlkit.vision.text.TextRecognizer, bmp: android.graphics.Bitmap): List<Pair<String, android.graphics.Rect>> =
         suspendCancellableCoroutine { cont ->
-            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             client.process(InputImage.fromBitmap(bmp, 0))
                 .addOnSuccessListener { text ->
-                    val out = ArrayList<Triple<String, android.graphics.Rect, Unit>>()
-                    for (b in text.textBlocks) for (l in b.lines) l.boundingBox?.let { out.add(Triple(l.text, it, Unit)) }
-                    client.close(); if (cont.isActive) cont.resume(out)
-                }
-                .addOnFailureListener { client.close(); if (cont.isActive) cont.resume(emptyList()) }
+                    val lines = text.textBlocks.flatMap { block -> block.lines.mapNotNull { line -> line.boundingBox?.let { line.text to it } } }
+                    if (cont.isActive) cont.resume(lines)
+                }.addOnFailureListener { if (cont.isActive) cont.resumeWith(Result.failure(it)) }
         }
 
-    /** Adds a hidden text layer to pages that have no text. Returns the number of pages recognised. */
-    suspend fun makeSearchable(input: String, out: String, progress: (Int, Int) -> Unit): Int = withContext(MuBg) {
+    suspend fun makeSearchable(input: String, out: String, progress: (Int, Int) -> Unit, script: String = "Latin", range: String = ""): Int = withContext(MuBg) {
         val reader = PdfDoc.open(input)
-        val pdf = PdfTools.openPdf(input)
-        val font = Font("Helvetica")
-        var done = 0
         try {
-            val fo = pdf.addSimpleFont(font, 0)
-            for (i in 0 until reader.pageCount) {
-                progress(i, reader.pageCount)
-                if (reader.pageText(i).trim().length > 20) continue
-                reader.measureMore(i, 1)
-                val s = reader.sizes[i]
-                val scale = (2200f / max(s[0], s[1])).coerceIn(1f, 4f)
-                val bmp = reader.render(i, scale, 0, 0, (s[0] * scale).toInt(), (s[1] * scale).toInt(), false)
-                val lines = recognise(bmp).map { (t, r, _) -> PdfTools.OcrLine(t, r.left / scale + s[2], r.top / scale + s[3], r.width() / scale, r.height() / scale) }
-                bmp.recycle()
-                if (lines.isNotEmpty()) { PdfTools.addTextLayer(pdf, i, lines, font, fo); done++ }
-            }
-            pdf.save(out, "garbage=2,compress")
-        } finally { font.destroy(); pdf.destroy(); reader.close() }
-        done
+            val selected = uk.jj.pdfplus.pdf.PageSelection.parse(range, reader.pageCount)
+            val pdf = PdfTools.openPdf(input)
+            try {
+                val recognizer = client(script)
+                try {
+                    var done = 0
+                    for ((k, i) in selected.withIndex()) {
+                        progress(k, selected.size)
+                        if (reader.pageText(i).isNotBlank()) continue
+                        reader.measureMore(i, 1)
+                        val s = reader.sizes[i]
+                        val scale = minOf(4f, 2200f / max(s[0], s[1]))
+                        val bmp = reader.render(i, scale, 0, 0, maxOf(1, (s[0] * scale).toInt()), maxOf(1, (s[1] * scale).toInt()), false)
+                        val lines = try { recognise(recognizer, bmp).map { (t, r) -> PdfTools.OcrLine(t, r.left / scale + s[2], r.top / scale + s[3], r.width() / scale, r.height() / scale) } } finally { bmp.recycle() }
+                        if (lines.isNotEmpty()) { PdfTools.unicodeTextLayer(pdf, i, lines); done++ }
+                    }
+                    progress(selected.size, selected.size)
+                    pdf.save(out, "garbage=2,compress,encrypt=keep")
+                    done
+                } finally { recognizer.close() }
+            } finally { pdf.destroy() }
+        } finally { reader.close() }
     }
 }
 

@@ -67,25 +67,25 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     }
 
     fun allFiles(source: String = "phone"): List<PdfFile> = query("source=?", arrayOf(source))
-    fun everyFile(): List<PdfFile> = query("1")
-    fun recent(limit: Int = 60): List<PdfFile> = query("lastOpened>0 AND source!='private'", order = "lastOpened DESC", limit = limit)
-    fun favourites(): List<PdfFile> = query("fav=1 AND source!='private'")
+    fun everyFile(): List<PdfFile> = query("source IN ('phone','drive','private')")
+    fun recent(limit: Int = 60): List<PdfFile> = query("lastOpened>0 AND source IN ('phone','drive')", order = "lastOpened DESC", limit = limit)
+    fun favourites(): List<PdfFile> = query("fav=1 AND source IN ('phone','drive')")
     fun file(path: String): PdfFile? = query("path=?", arrayOf(path)).firstOrNull()
-    fun byName(q: String): List<PdfFile> = query("name LIKE ? AND source!='private'", arrayOf("%$q%"), limit = 200)
-    fun withTag(tag: String): List<PdfFile> = query("(','||tags||',') LIKE ? AND source!='private'", arrayOf("%,$tag,%"))
+    fun byName(q: String): List<PdfFile> = query("name LIKE ? AND source IN ('phone','drive')", arrayOf("%$q%"), limit = 200)
+    fun withTag(tag: String): List<PdfFile> = query("(','||tags||',') LIKE ? AND source IN ('phone','drive')", arrayOf("%,$tag,%"))
     fun unindexed(limit: Int): List<PdfFile> = query("indexed=0 AND source='phone'", order = "lastOpened DESC, mtime DESC", limit = limit)
-    fun withoutPageCount(limit: Int): List<PdfFile> = query("pages=0", order = "lastOpened DESC, mtime DESC", limit = limit)
+    fun withoutPageCount(limit: Int): List<PdfFile> = query("pages=0 AND source IN ('phone','private','drive')", order = "lastOpened DESC, mtime DESC", limit = limit)
 
     fun allTags(): List<String> {
         val set = sortedSetOf<String>(String.CASE_INSENSITIVE_ORDER)
-        readableDatabase.rawQuery("SELECT tags FROM files WHERE tags!=''", null).use { c ->
+        readableDatabase.rawQuery("SELECT tags FROM files WHERE tags!='' AND source IN ('phone','drive')", null).use { c ->
             while (c.moveToNext()) c.getString(0).split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { set.add(it) }
         }
         return set.toList()
     }
 
     /** Insert new files and refresh size/mtime of changed ones; keeps user data (favourite, tags, position). */
-    fun upsertScanned(found: List<PdfFile>, source: String) {
+    fun upsertScanned(found: List<PdfFile>, source: String, complete: Boolean = true) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -96,6 +96,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
             for (f in found) {
                 val old = existing.remove(f.path)
                 if (old == null) {
+                    db.execSQL("UPDATE files SET source=?, size=?, mtime=?, indexed=0, pages=0 WHERE path=? AND source=?", arrayOf(source, f.size, f.mtime, f.path, "unavailable:$source"))
                     db.insertWithOnConflict("files", null, ContentValues().apply {
                         put("path", f.path); put("name", f.name); put("size", f.size); put("mtime", f.mtime)
                         put("source", source); put("driveId", f.driveId)
@@ -107,7 +108,10 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                     db.delete("pagetext", "path=?", arrayOf(f.path))
                 }
             }
-            for (gone in existing.keys) removeInternal(db, gone)
+            if (complete) for (gone in existing.keys) {
+                db.execSQL("UPDATE files SET source=?, indexed=0 WHERE path=?", arrayOf("unavailable:$source", gone))
+                db.delete("pagetext", "path=?", arrayOf(gone))
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -124,6 +128,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     fun remove(path: String) = removeInternal(writableDatabase, path)
 
     fun ensure(path: String, name: String, size: Long, mtime: Long, source: String = "phone") {
+        writableDatabase.execSQL("UPDATE files SET source=?, size=?, mtime=?, pages=0, indexed=0 WHERE path=? AND source=?", arrayOf(source, size, mtime, path, "unavailable:$source"))
         writableDatabase.insertWithOnConflict("files", null, ContentValues().apply {
             put("path", path); put("name", name); put("size", size); put("mtime", mtime); put("source", source)
         }, SQLiteDatabase.CONFLICT_IGNORE)
@@ -146,6 +151,15 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     fun setTags(path: String, tags: List<String>) = update(path) { put("tags", tags.joinToString(",")) }
     fun setPages(path: String, pages: Int) = update(path) { put("pages", pages) }
     fun setIndexed(path: String) = update(path) { put("indexed", 1) }
+    fun refreshAfterSave(path: String, size: Long, mtime: Long, pages: Int) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            update(path) { put("size", size); put("mtime", mtime); put("pages", pages); put("indexed", 0) }
+            db.delete("pagetext", "path=?", arrayOf(path))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
     fun markOpened(path: String) = update(path) { put("lastOpened", System.currentTimeMillis()) }
     fun setOpened(path: String, time: Long) = update(path) { put("lastOpened", time) }
     fun clearRecent(path: String) = update(path) { put("lastOpened", 0) }
@@ -183,7 +197,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     fun collections(): List<Collection> {
         val out = ArrayList<Collection>()
         readableDatabase.rawQuery(
-            "SELECT c.id, c.name, (SELECT COUNT(*) FROM collection_files f WHERE f.cid=c.id) FROM collections c ORDER BY c.name COLLATE NOCASE", null
+            "SELECT c.id, c.name, (SELECT COUNT(*) FROM collection_files f JOIN files p ON p.path=f.path WHERE f.cid=c.id AND p.source IN ('phone','drive')) FROM collections c ORDER BY c.name COLLATE NOCASE", null
         ).use { c -> while (c.moveToNext()) out.add(Collection(c.getLong(0), c.getString(1), c.getInt(2))) }
         return out
     }
@@ -197,7 +211,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     }
 
     fun collectionFiles(id: Long): List<PdfFile> =
-        query("path IN (SELECT path FROM collection_files WHERE cid=?)", arrayOf(id.toString()))
+        query("source IN ('phone','drive') AND path IN (SELECT path FROM collection_files WHERE cid=?)", arrayOf(id.toString()))
 
     fun collectionsOf(path: String): Set<Long> {
         val out = HashSet<Long>()
@@ -211,10 +225,22 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     }
 
     // Full-text index
-    fun indexPages(path: String, pages: List<Pair<Int, String>>) {
+    fun clearSearchIndex() {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            db.delete("pagetext", null, null)
+            db.execSQL("UPDATE files SET indexed=0")
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    fun indexPages(path: String, pages: List<Pair<Int, String>>, expectedMtime: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = file(path)
+            if (current == null || current.source != "phone" || current.mtime != expectedMtime) return
             db.delete("pagetext", "path=?", arrayOf(path))
             val st = db.compileStatement("INSERT INTO pagetext(path,page,body) VALUES(?,?,?)")
             for ((page, body) in pages) {
@@ -236,7 +262,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         try {
             readableDatabase.rawQuery(
                 "SELECT t.path, t.page, snippet(pagetext, '', '', '…', -1, 14), f.name FROM pagetext t JOIN files f ON f.path=t.path " +
-                    "WHERE pagetext MATCH ? AND f.source!='private' LIMIT $limit", arrayOf(match)
+                    "WHERE pagetext MATCH ? AND f.source IN ('phone','drive') LIMIT $limit", arrayOf(match)
             ).use { c ->
                 while (c.moveToNext()) out.add(TextHit(c.getString(0), c.getString(3), c.getInt(1), c.getString(2).replace('\n', ' ')))
             }
