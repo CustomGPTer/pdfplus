@@ -12,6 +12,30 @@
 
 Read, annotate, fill and sign, edit, scan, convert, compress and redact. PDF+ brings the tools other PDF apps charge for into one free app.
 
+### Reading
+
+- **Read comfortably:** Scroll, one page or two-page spreads, deep zoom, and day, night, sepia and custom colours.
+- **Reading view and read aloud:** Text re-laid to fit the screen, and read aloud with your phone's voices.
+- **Find anything:** Folders, favourites, tags and collections, and search inside your documents.
+
+### Working
+
+- **Mark up:** Highlight, underline, draw, type, notes, shapes, stamps and pictures.
+- **Fill and sign:** Forms, tick boxes, drawn or typed signatures, or a certificate-based digital ID.
+- **Edit:** Change a line of text, move or remove a picture, add text, images and form fields.
+- **Measure drawings:** Set the scale, then measure lengths, routes and areas, and switch layers.
+
+### Tools
+
+- **Organise pages:** Reorder, rotate, delete, extract, crop and insert pages. Merge and split files.
+- **Scan and convert:** Scan paper to PDF, on-device OCR, compress for email, and convert to and from pictures, text, Word and Excel.
+- **Protect:** True redaction, passwords and permissions, an app lock and a private folder.
+
+### Across devices
+
+- **Google Drive, if you want it:** Open PDFs from Drive folders you choose, and keep your place the same on all your Android devices.
+- **New-version notice:** PDF+ tells you when a newer version is out.
+
 ## Download the PDF+ APK
 
 - **Official download:** [torusapps.com/pdfplus](https://torusapps.com/pdfplus/), with the app's screens, release notes and privacy X-ray.
