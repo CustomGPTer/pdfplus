@@ -1,11 +1,9 @@
-PDF+ 1.0.3.
+PDF+ 1.0.4.
 
-- Safer saving: if a PDF changed on disk since you opened it, PDF+ keeps your edits for a separate copy instead of overwriting.
-- Signed PDFs: an unchanged signed file is copied byte for byte, and you're warned before an edit would break a signature.
-- Sync: files moved to Private or removed from sync stay off this phone, and removed bookmarks no longer come back.
-- Long jobs can be cancelled from the notification (Android 13 and later ask for notification permission when needed).
-- Exports show exactly where the files went, with Open and Share.
-- Page calibration follows pages when you reorder, insert or undo.
-- OCR handles pages that mix real text with scanned areas, read aloud says when no voice engine is installed, and imported photos keep the right way up.
+- Fixes damaged files from Make searchable, Compress and the other tools. If a PDF has a fault in its internal index, PDF+ now reads the whole file before changing anything, so edits can no longer go missing or show up as black shapes in Chrome and on Android.
+- Every file PDF+ saves is reopened and checked before it is kept. A file that fails the check is not saved, and you get a message instead of a broken PDF.
+- Page numbers, headers, watermarks and searchable text stay on their own page. A second stamp no longer changes the font or strength of an earlier one.
+- PDF to Word and PDF to Excel no longer write characters that stopped Word or Excel opening the file.
+- Search keeps its "3 of 12" counter on the result you are looking at.
 
 Installs over the earlier version and keeps everything.
