@@ -341,8 +341,11 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
                 pageCount = d.pageCount
                 then()
             } else {
-                if (result.exceptionOrNull() is SourceChanged) dialog = RDialog.Message(
+                val error = result.exceptionOrNull()
+                if (error is SourceChanged) dialog = RDialog.Message(
                     "PDF changed on disk", "Your edits are still open. Use Save a copy to keep them separately, or discard your edits and reopen the current PDF."
+                ) else if (error is uk.jj.pdfplus.pdf.PdfIntegrity.Damaged) dialog = RDialog.Message(
+                    "PDF not saved", error.message ?: "The saved file failed its check, so the original was kept."
                 ) else toast = "Could not save to this location. Use Save a copy."
                 failed()
             }
@@ -419,10 +422,13 @@ class Session(val path: String, private val scope: CoroutineScope) : PdfViewList
                 val h = withContext(Mu) { runCatching { d.search(i, q, caseSensitive, wholeWord) }.getOrDefault(emptyList()) }
                 if (h.isNotEmpty()) {
                     all[i] = h
+                    // Hits from pages before the start page sort in front, so keep the counter on the hit being shown.
+                    val current = searchHits.getOrNull(searchIndex)
                     for (k in h.indices) flat.add(i to k)
                     flat.sortWith(compareBy({ it.first }, { it.second }))
                     searchHits = flat.toList(); view?.hits = HashMap(all)
                     if (!shown) { shown = true; searchIndex = flat.indexOf(i to 0); showHit() }
+                    else if (current != null) searchIndex = flat.indexOf(current)
                 }
             }
             searching = false

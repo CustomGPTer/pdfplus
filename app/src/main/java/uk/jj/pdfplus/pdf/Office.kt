@@ -12,14 +12,22 @@ object Office {
 
     private fun esc(s: String): String {
         val sb = StringBuilder(s.length + 16)
-        for (ch in s) when {
-            ch == '&' -> sb.append("&amp;")
-            ch == '<' -> sb.append("&lt;")
-            ch == '>' -> sb.append("&gt;")
-            ch == '"' -> sb.append("&quot;")
-            ch.code < 32 && ch != '\t' && ch != '\n' -> {}
-            ch.isSurrogate() || ch.code == 0xFFFE || ch.code == 0xFFFF -> sb.append(ch)
-            else -> sb.append(ch)
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            when {
+                ch == '&' -> sb.append("&amp;")
+                ch == '<' -> sb.append("&lt;")
+                ch == '>' -> sb.append("&gt;")
+                ch == '"' -> sb.append("&quot;")
+                // Characters XML cannot hold make Word and Excel refuse the whole file.
+                ch.code < 32 && ch != '\t' && ch != '\n' -> {}
+                ch.code == 0xFFFE || ch.code == 0xFFFF -> {}
+                ch.isHighSurrogate() && i + 1 < s.length && s[i + 1].isLowSurrogate() -> { sb.append(ch).append(s[i + 1]); i++ }
+                ch.isSurrogate() -> {}
+                else -> sb.append(ch)
+            }
+            i++
         }
         return sb.toString()
     }

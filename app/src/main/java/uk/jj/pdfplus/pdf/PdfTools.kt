@@ -29,14 +29,23 @@ import kotlin.math.sin
 object PdfTools {
 
     private const val FONT_KEY = "PdfPlusF1"
-    private const val GS_KEY = "PdfPlusGS"
+
+    /** Each font and each opacity gets its own resource name, so a second stamp never restyles the first. */
+    private fun fontKey(fontObj: PDFObject) = "PdfPlusF" + fontObj.asIndirect()
+    private fun gsKey(opacity: Float) = "PdfPlusGS" + (opacity.coerceIn(0f, 1f) * 1000).toInt()
 
     fun openPdf(path: String, password: String? = null, permission: Int = Document.PERMISSION_EDIT): PDFDocument {
         val d = Document.openDocument(path)
         if (d.needsPassword() && (password == null || !d.authenticatePassword(password))) { d.destroy(); throw NeedsPassword() }
         if (!d.hasPermission(permission)) { d.destroy(); error("The document owner restricted this action") }
-        return d.asPDF() ?: run { d.destroy(); throw IllegalArgumentException("Not a PDF file") }
+        val pdf = d.asPDF() ?: run { d.destroy(); throw IllegalArgumentException("Not a PDF file") }
+        try { PdfIntegrity.settle(pdf) } catch (error: Throwable) { pdf.destroy(); throw error }
+        return pdf
     }
+
+    /** Every tool saves through here: it refuses a late repair and checks the written file before it is kept. */
+    private fun PDFDocument.saveChecked(out: String, options: String = SAVE, password: String? = null) =
+        PdfIntegrity.save(this, out, options, password)
 
     private const val SAVE = "garbage=2,compress"
 
@@ -49,7 +58,7 @@ object PdfTools {
                 val page = document.addPage(Rect(0f, 0f, width, height), 0, document.newDictionary(), "")
                 document.insertPage(-1, page)
             }
-            document.save(temporary.absolutePath, SAVE)
+            document.saveChecked(temporary.absolutePath)
             java.nio.file.Files.move(temporary.toPath(), out.toPath())
         } finally {
             document.destroy()
@@ -67,7 +76,7 @@ object PdfTools {
                 val src = openPdf(p, passwords[p], Document.PERMISSION_ASSEMBLE)
                 try { for (i in 0 until src.countPages()) { uk.jj.pdfplus.ui.ToolJobs.checkpoint(); dst.graftPage(-1, src, i) } } finally { src.destroy() }
             }
-            dst.save(out, SAVE)
+            dst.saveChecked(out)
         } finally { dst.destroy() }
     }
 
@@ -77,7 +86,7 @@ object PdfTools {
         val dst = PDFDocument()
         try {
             for (i in pages) if (i in 0 until src.countPages()) dst.graftPage(-1, src, i)
-            dst.save(out, SAVE)
+            dst.saveChecked(out)
         } finally { dst.destroy(); src.destroy() }
     }
 
@@ -96,7 +105,7 @@ object PdfTools {
                 try {
                     for (i in start until end) { uk.jj.pdfplus.ui.ToolJobs.checkpoint(); dst.graftPage(-1, src, i) }
                     val f = uk.jj.pdfplus.data.Library.uniqueFile(outDir, "$baseName - part $part.pdf")
-                    dst.save(f.absolutePath, SAVE); out.add(f)
+                    dst.saveChecked(f.absolutePath); out.add(f)
                 } finally { dst.destroy() }
                 start = end; part++
             }
@@ -118,7 +127,7 @@ object PdfTools {
                 obj.put("Rotate", ((cur + deg) % 360 + 360) % 360)
             }
             src.rearrangePages(order.filter { it in 0 until src.countPages() }.toIntArray())
-            src.save(out, SAVE)
+            src.saveChecked(out)
         } finally { src.destroy() }
     }
 
@@ -134,7 +143,7 @@ object PdfTools {
                 val o = openPdf(other)
                 try { for (i in 0 until o.countPages()) src.graftPage(at + i, o, i) } finally { o.destroy() }
             }
-            src.save(out, SAVE)
+            src.saveChecked(out)
         } finally { src.destroy() }
     }
 
@@ -149,7 +158,7 @@ object PdfTools {
                 if (r.x1 - r.x0 > 20 && r.y1 - r.y0 > 20) pg.setCropBox(r.transform(Matrix.Inverted(pg.transform)).normalised())
                 pg.destroy()
             }
-            src.save(out, SAVE)
+            src.saveChecked(out)
         } finally { src.destroy() }
     }
 
@@ -178,16 +187,38 @@ object PdfTools {
 
     private fun f(v: Float) = String.format(Locale.ROOT, "%.3f", v)
 
+    /**
+     * Returns a resource dictionary that belongs to [page] alone. Many PDFs share one resource dictionary between
+     * pages, or inherit it from the page tree; writing into that would add every page's entries to every page.
+     */
     private fun resources(doc: PDFDocument, page: PDFObject): PDFObject {
-        var res = page.getInheritable("Resources")
-        if (res == null || res.isNull) { res = doc.newDictionary(); page.put("Resources", res) }
-        return res.resolve()
+        val own = page.get("Resources")
+        val res = when {
+            own == null || own.isNull -> page.getInheritable("Resources").let { if (it == null || it.isNull) doc.newDictionary() else copyDict(doc, it) }
+            own.isIndirect -> copyDict(doc, own)
+            else -> return own
+        }
+        page.put("Resources", res)
+        return res
     }
 
+    /** Same as [resources] for a sub-dictionary such as Font or XObject: a shared one is copied first. */
     private fun subDict(doc: PDFDocument, parent: PDFObject, key: String): PDFObject {
-        var d = parent.get(key)
-        if (d == null || d.isNull) { d = doc.newDictionary(); parent.put(key, d) }
-        return d.resolve()
+        val d = parent.get(key)
+        val own = when {
+            d == null || d.isNull -> doc.newDictionary()
+            d.isIndirect -> copyDict(doc, d)
+            else -> return d
+        }
+        parent.put(key, own)
+        return own
+    }
+
+    private fun copyDict(doc: PDFDocument, source: PDFObject): PDFObject {
+        val from = source.resolve()
+        val copy = doc.newDictionary()
+        if (from.isDictionary) for (key in from) copy.put(key, from.get(key))
+        return copy
     }
 
     /** Appends drawing commands written in upright top-left page coordinates (points, y down). */
@@ -205,21 +236,23 @@ object PdfTools {
         pg.destroy()
     }
 
-    private fun ensureFont(doc: PDFDocument, pageNo: Int, fontObj: PDFObject, opacity: Float) {
+    private fun ensureFont(doc: PDFDocument, pageNo: Int, fontObj: PDFObject, opacity: Float): String {
         val res = resources(doc, doc.findPage(pageNo))
-        subDict(doc, res, "Font").put(FONT_KEY, fontObj)
+        val key = fontKey(fontObj)
+        subDict(doc, res, "Font").put(key, fontObj)
         if (opacity < 1f) {
             val gs = doc.newDictionary(); gs.put("ca", opacity); gs.put("CA", opacity)
-            subDict(doc, res, "ExtGState").put(GS_KEY, gs)
+            subDict(doc, res, "ExtGState").put(gsKey(opacity), gs)
         }
+        return key
     }
 
-    private fun textCmd(text: String, size: Float, x: Float, y: Float, rgb: FloatArray, angleDeg: Float = 0f, opacity: Float = 1f, invisible: Boolean = false, hScale: Float = 100f): String {
+    private fun textCmd(text: String, size: Float, x: Float, y: Float, rgb: FloatArray, angleDeg: Float = 0f, opacity: Float = 1f, invisible: Boolean = false, hScale: Float = 100f, font: String = FONT_KEY): String {
         val a = Math.toRadians(angleDeg.toDouble())
         val c = cos(a).toFloat(); val s = sin(a).toFloat()
         return buildString {
-            if (opacity < 1f) append("/$GS_KEY gs\n")
-            append("BT\n/$FONT_KEY ${f(size)} Tf\n")
+            if (opacity < 1f) append("/${gsKey(opacity)} gs\n")
+            append("BT\n/$font ${f(size)} Tf\n")
             if (invisible) append("3 Tr\n")
             if (hScale != 100f) append("${f(hScale)} Tz\n")
             append("${f(rgb[0])} ${f(rgb[1])} ${f(rgb[2])} rg\n")
@@ -241,7 +274,7 @@ object PdfTools {
                 val label = format.replace("{n}", (start + i - if (skipFirst) 1 else 0).toString()).replace("{total}", (n - if (skipFirst) 1 else 0).toString())
                 stampEdge(doc, i, fo, font, label, size, position, floatArrayOf(0.2f, 0.2f, 0.2f))
             }
-            doc.save(out, SAVE)
+            doc.saveChecked(out)
         } finally { font.destroy(); doc.destroy() }
     }
 
@@ -260,8 +293,8 @@ object PdfTools {
                 canvas.drawText(text, left, y, paint)
             }
         } else {
-            ensureFont(doc, pageNo, fo, 1f)
-            appendContent(doc, pageNo, textCmd(text, size, x, y, rgb))
+            val key = ensureFont(doc, pageNo, fo, 1f)
+            appendContent(doc, pageNo, textCmd(text, size, x, y, rgb, font = key))
         }
     }
 
@@ -277,7 +310,7 @@ object PdfTools {
                 stampEdge(doc, i, fo, font, fill(header), size, 3, floatArrayOf(0.25f, 0.25f, 0.25f))
                 stampEdge(doc, i, fo, font, fill(footer), size, 0, floatArrayOf(0.25f, 0.25f, 0.25f))
             }
-            doc.save(out, SAVE)
+            doc.saveChecked(out)
         } finally { font.destroy(); doc.destroy() }
     }
 
@@ -302,10 +335,10 @@ object PdfTools {
                     }
                     continue
                 }
-                ensureFont(doc, i, fo, opacity)
-                appendContent(doc, i, textCmd(text, size, x, y, color.toRgb(), angle, opacity))
+                val key = ensureFont(doc, i, fo, opacity)
+                appendContent(doc, i, textCmd(text, size, x, y, color.toRgb(), angle, opacity, font = key))
             }
-            doc.save(out, SAVE)
+            doc.saveChecked(out)
         } finally { font.destroy(); doc.destroy() }
     }
 
@@ -325,17 +358,21 @@ object PdfTools {
             surface.writeTo(bytes)
         } finally { surface.close() }
         val generated = Document.openDocument(bytes.toByteArray(), "pdf")
+        val keep = ArrayList<PDFObject>()
+        fun <T : PDFObject?> T.held(): T { if (this != null) keep.add(this); return this }
         try {
-            val page = generated.asPDF().findPage(0)
+            val source = generated.asPDF() ?: error("The text layer could not be built")
+            val page = source.findPage(0).held()
+            val map = doc.newPDFGraftMap()
             val form = doc.newDictionary()
             form.put("Type", doc.newName("XObject")); form.put("Subtype", doc.newName("Form"))
             if (invisible) { val group = doc.newDictionary(); group.put("S", doc.newName("Transparency")); group.put("I", true); form.put("Group", group) }
-            form.put("BBox", doc.graftObject(page.getInheritable("MediaBox")))
-            form.put("Resources", doc.graftObject(page.getInheritable("Resources")))
-            val contents = page.get("Contents")
+            form.put("BBox", map.graftObject(page.getInheritable("MediaBox").held()))
+            form.put("Resources", map.graftObject(page.getInheritable("Resources").held()))
+            val contents = page.get("Contents").held()
             val buffer = com.artifex.mupdf.fitz.Buffer()
             try {
-                if (contents.isArray) for (n in 0 until contents.size()) { buffer.writeBytes(contents.get(n).readStream()); buffer.writeBytes(byteArrayOf(10)) }
+                if (contents.isArray) for (n in 0 until contents.size()) { buffer.writeBytes(contents.get(n).held().readStream()); buffer.writeBytes(byteArrayOf(10)) }
                 else buffer.writeBytes(contents.readStream())
                 val ref = doc.addStream(buffer, form)
                 val key = "PdfPlusText" + ref.asIndirect()
@@ -348,8 +385,12 @@ object PdfTools {
                     "/$stateName gs "
                 } else ""
                 appendContent(doc, pageNo, "${state}1 0 0 -1 ${f(bounds.x0)} ${f(bounds.y0 + h)} cm /$key Do")
-            } finally { buffer.destroy() }
-        } finally { generated.destroy() }
+            } finally { buffer.destroy(); map.destroy() }
+        } finally {
+            // Wrappers from the temporary document must go before it does, never later on the finalizer thread.
+            for (obj in keep) if (obj !== PDFObject.Null) runCatching { obj.destroy() }
+            generated.destroy()
+        }
     }
 
     fun unicodeTextLayer(doc: PDFDocument, pageNo: Int, lines: List<OcrLine>) = textOverlay(doc, pageNo, invisible = true) { canvas ->
@@ -383,7 +424,7 @@ object PdfTools {
             val res = resources(doc, doc.findPage(pageNo))
             val key = "PdfPlus" + fontName.filter { it.isLetterOrDigit() }
             subDict(doc, res, "Font").put(key, fo)
-            appendContent(doc, pageNo, textCmd(text, size, x, baseline, color.toRgb()).replace("/$FONT_KEY ", "/$key "))
+            appendContent(doc, pageNo, textCmd(text, size, x, baseline, color.toRgb(), font = key))
         } finally { font.destroy() }
     }
 
@@ -426,7 +467,7 @@ object PdfTools {
 
     fun flatten(input: String, out: String, password: String? = null) {
         val doc = openPdf(input, password)
-        try { doc.bake(true, true); doc.save(out, "garbage=2,compress,encrypt=keep") } finally { doc.destroy() }
+        try { doc.bake(true, true); doc.saveChecked(out, "garbage=2,compress,encrypt=keep", password) } finally { doc.destroy() }
     }
 
     fun setMetadata(input: String, out: String, title: String, author: String, subject: String, keywords: String) {
@@ -434,7 +475,7 @@ object PdfTools {
         try {
             doc.setMetaData(Document.META_INFO_TITLE, title); doc.setMetaData(Document.META_INFO_AUTHOR, author)
             doc.setMetaData(Document.META_INFO_SUBJECT, subject); doc.setMetaData(Document.META_INFO_KEYWORDS, keywords)
-            doc.save(out, SAVE)
+            doc.saveChecked(out)
         } finally { doc.destroy() }
     }
 
@@ -459,7 +500,7 @@ object PdfTools {
         if (level == 3) {
             val doc = openPdf(input, password)
             try {
-                doc.save(out, "garbage=4,compress,compress-fonts,compress-images")
+                doc.saveChecked(out, "garbage=4,compress,compress-fonts,compress-images")
             } finally { doc.destroy() }
             return File(input).length() - File(out).length()
         }
@@ -506,7 +547,7 @@ object PdfTools {
                 }
             }
             if (level > 0) runCatching { doc.subsetFonts() }
-            doc.save(out, "garbage=4,compress,compress-fonts")
+            doc.saveChecked(out, "garbage=4,compress,compress-fonts")
         } finally { doc.destroy() }
         return File(input).length() - File(out).length()
     }
@@ -596,7 +637,7 @@ object PdfTools {
                     } finally { if (adjusted !== bmp) adjusted.recycle() }
                 } finally { bmp.recycle() }
             }
-            doc.save(out, SAVE)
+            doc.saveChecked(out)
         } finally { doc.destroy() }
     }
 

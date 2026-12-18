@@ -43,6 +43,31 @@ class DocumentDeviceTest {
         read(original) { assertTrue(it.annots(0).any { a -> a.contents == "Site note" }) }
     }
 
+    /** Moves the last cross-reference offset so MuPDF must repair the file when it first reads that object. */
+    private fun damageCrossReference(file: File) {
+        val bytes = file.readBytes()
+        val text = String(bytes, Charsets.ISO_8859_1)
+        val table = text.lastIndexOf("\nxref")
+        assertTrue("expected a classic cross-reference table", table > 0)
+        val entry = Regex("(\\d{10}) 00000 n").findAll(text, table).last()
+        val moved = String.format(java.util.Locale.ROOT, "%010d", entry.groupValues[1].toLong() + 7)
+        moved.toByteArray(Charsets.ISO_8859_1).copyInto(bytes, entry.range.first)
+        file.writeBytes(bytes)
+    }
+
+    @Test fun damagedFileKeepsEveryEditAndBrokenOutputIsRejected() {
+        val original = blank(6)
+        damageCrossReference(original)
+        assertTrue(runCatching { PdfIntegrity.verify(original) }.exceptionOrNull() is PdfIntegrity.Damaged)
+        val stamped = File(work, "stamped.pdf")
+        PdfTools.watermark(original.path, stamped.path, "DRAFT", 60f, 0.3f, 45f, android.graphics.Color.GRAY)
+        PdfIntegrity.verify(stamped, expectedPages = 6)
+        read(stamped) { pdf -> for (i in 0 until pdf.pageCount) assertTrue("page ${i + 1}", pdf.pageText(i).contains("DRAFT")) }
+        val numbered = File(work, "numbered.pdf")
+        PdfTools.pageNumbers(stamped.path, numbered.path, 0, 1, "Page {n}", 10f, false)
+        read(numbered) { pdf -> for (i in 0 until pdf.pageCount) assertTrue(pdf.pageText(i).contains("DRAFT") && pdf.pageText(i).contains("Page ${i + 1}")) }
+    }
+
     @Test fun externalRevisionCannotBeReplacedByStaleEdits() {
         val original = blank(1)
         val updated = File(work, "external.pdf")

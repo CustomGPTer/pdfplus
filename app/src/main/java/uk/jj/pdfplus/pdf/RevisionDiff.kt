@@ -82,7 +82,7 @@ object RevisionDiff {
                 progress(i + 1, total)
             }
             if (changed > 0) {
-                report.save(tmp.path, "garbage=2,compress")
+                PdfIntegrity.save(report, tmp.path, "garbage=2,compress")
                 Files.move(tmp.toPath(), out.toPath())
             }
             return changed

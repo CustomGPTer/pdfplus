@@ -218,7 +218,7 @@ object Ocr {
                         if (lines.isNotEmpty()) { PdfTools.unicodeTextLayer(pdf, i, lines); done++ }
                     }
                     progress(selected.size, selected.size)
-                    pdf.save(out, "garbage=2,compress,encrypt=keep")
+                    uk.jj.pdfplus.pdf.PdfIntegrity.save(pdf, out, "garbage=2,compress,encrypt=keep", password)
                     done
                 } finally { recognizer.close() }
             } finally { pdf.destroy() }

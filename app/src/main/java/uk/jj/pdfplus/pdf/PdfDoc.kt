@@ -87,6 +87,11 @@ fun FloatArray.quadBounds() = RectF(
 class PdfDoc private constructor(val path: String, private var doc: Document, private var password: String?, private var revision: ByteArray?) {
     var pdf: PDFDocument? = if (doc.isPDF) doc.asPDF() else null
         private set
+
+    init {
+        // Documents opened for reading and editing are fully parsed now, so a repair cannot discard edits later.
+        if (revision != null) pdf?.let { PdfIntegrity.settle(it) }
+    }
     var pageCount: Int = doc.countPages()
         private set
 
@@ -652,6 +657,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
             val incremental = signed && !requiresFullSave && p.canBeSavedIncrementally() && (signedDraft != null || sourceMatches())
             if (incremental) (signedDraft ?: File(path)).copyTo(temporary, overwrite = true)
             pendingSave = true
+            PdfIntegrity.checkNotRepairedLate(p)
             p.save(temporary.path, when { incremental -> "incremental"; requiresFullSave -> "garbage=4,compress,encrypt=keep"; else -> "compress,encrypt=keep" })
             verifySaved(temporary, pageCount)
             java.io.RandomAccessFile(temporary, "rw").use { it.fd.sync() }
@@ -666,6 +672,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
             check(!opened.needsPassword() || password?.let { opened.authenticatePassword(it) } == true)
             check(opened.countPages() == expected) { "Saved page count does not match" }
         } finally { opened.destroy() }
+        PdfIntegrity.verify(file, password, expected)
     }
 
     fun recoverEdits(journal: File) {
@@ -678,6 +685,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         doc.destroy()
         doc = restored
         pdf = restored.asPDF()
+        pdf?.let { PdfIntegrity.settle(it) }
         requiresFullSave = pdf?.countSignatures() == 0
         signedDraft = if (requiresFullSave) null else journal
         pendingSave = true
@@ -729,6 +737,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
                     options == "incremental" -> "garbage=2,compress"
                     else -> options
                 }
+                PdfIntegrity.checkNotRepairedLate(p)
                 p.save(tmp.absolutePath, "$writeOptions,encrypt=keep")
             }
             check(tmp.length() > 0) { "The saved document was empty" }
@@ -756,6 +765,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         doc = Document.openDocument(path)
         if (doc.needsPassword()) password?.let { doc.authenticatePassword(it) }
         pdf = if (doc.isPDF) doc.asPDF() else null
+        pdf?.let { PdfIntegrity.settle(it) }
         initSizes()
         runCatching { pdf?.enableJournal() }
     }
