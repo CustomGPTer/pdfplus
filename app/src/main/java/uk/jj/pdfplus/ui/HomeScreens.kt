@@ -67,6 +67,7 @@ import uk.jj.pdfplus.data.Collection
 import uk.jj.pdfplus.data.Library
 import uk.jj.pdfplus.data.PdfFile
 import uk.jj.pdfplus.data.TextHit
+import uk.jj.pdfplus.extras.Drive
 import uk.jj.pdfplus.reader.Reader
 import java.io.File
 
@@ -102,7 +103,7 @@ fun FileRow(f: PdfFile, onOpen: () -> Unit, actions: FileActions?) {
                 item("Rename") { actions.dialog = FileDialog.Rename(f) }
                 item("Share") { actions.share(f) }
                 if (f.source == "private") item("Move out of private folder") { actions.setPrivate(f, false) } else item("Move to private folder") { actions.setPrivate(f, true) }
-                if (f.source != "private") { if (f.folder == uk.jj.pdfplus.extras.Drive.syncedDir().absolutePath) item("Stop syncing this file") { actions.setSynced(f, false) } else item("Keep in sync across devices") { actions.setSynced(f, true) } }
+                if (f.source != "private") { if (Drive.isSynced(File(f.path))) item("Stop syncing this file") { actions.setSynced(f, false) } else item("Keep in sync across devices") { actions.setSynced(f, true) } }
                 if (f.lastOpened > 0) item("Remove from recent") { actions.clearRecent(f) }
                 item("Delete") { actions.dialog = FileDialog.Delete(f) }
             }
@@ -113,6 +114,7 @@ fun FileRow(f: PdfFile, onOpen: () -> Unit, actions: FileActions?) {
 sealed class FileDialog {
     class Rename(val f: PdfFile) : FileDialog()
     class Delete(val f: PdfFile) : FileDialog()
+    class PrivateSync(val f: PdfFile) : FileDialog()
     class Tags(val f: PdfFile) : FileDialog()
     class Collections(val f: PdfFile) : FileDialog()
 }
@@ -123,31 +125,56 @@ class FileActions(private val ctx: android.content.Context, private val scope: k
     fun favourite(f: PdfFile) = io { App.db.setFavourite(f.path, !f.favourite) }
     fun clearRecent(f: PdfFile) = io { App.db.clearRecent(f.path) }
     fun share(f: PdfFile) = ctx.shareFiles(listOf(File(f.path)))
-    fun setPrivate(f: PdfFile, private: Boolean) = Reader.prepareFileOperation(f.path) { scope.launch {
-        val ok = withContext(Dispatchers.IO) { Library.setPrivate(f, private) }
-        ctx.toast(if (!ok) "Could not move the file." else if (private) "Moved to the private folder. Other apps can no longer see it." else "Moved to Documents/PDF+.")
-    } }
+    fun setPrivate(f: PdfFile, private: Boolean, confirmed: Boolean = false) {
+        val wasSynced = Drive.isSynced(File(f.path))
+        if (private && wasSynced && !confirmed) {
+            dialog = FileDialog.PrivateSync(f)
+            return
+        }
+        Reader.prepareFileOperation(f.path) { scope.launch {
+        val ok = withContext(Dispatchers.IO) {
+            if (private) Drive.leaveSynced(File(f.path)) { Library.setPrivate(f, true) } else Library.setPrivate(f, false)
+        }
+        ctx.toast(when {
+            !ok -> "Could not move the file."
+            private && wasSynced -> "Moved to Private and removed from sync on this device. Existing copies in Drive and on other devices are still there."
+            private -> "Moved to the private folder."
+            else -> "Moved to ${App.outputDir().absolutePath}."
+        })
+        } }
+    }
 
     fun setSynced(f: PdfFile, on: Boolean) = Reader.prepareFileOperation(f.path) { scope.launch {
-        val ok = withContext(Dispatchers.IO) { Library.moveTo(f, if (on) uk.jj.pdfplus.extras.Drive.syncedDir() else App.outputDir()) }
-        ctx.toast(if (!ok) "Could not move the file." else if (on) "Moved to Documents/PDF+/Synced. Turn on file sync in Settings, Google Drive, if it is off." else "Moved to Documents/PDF+. The copy in Drive is left where it is.")
-        if (ok && on) uk.jj.pdfplus.extras.Drive.sync(ctx, force = true)
+        val ok = withContext(Dispatchers.IO) {
+            if (on) Drive.joinSynced(f) else Drive.leaveSynced(File(f.path)) { Library.moveTo(f, App.outputDir()) }
+        }
+        ctx.toast(when {
+            !ok -> "Could not move the file."
+            on -> "Moved to ${Drive.syncedDir().absolutePath}. Enable file sync in Google Drive settings to upload it."
+            else -> "Removed from sync on this device. The copy in Drive stays in Drive."
+        })
+        if (ok && on) Drive.sync(ctx, force = true)
     } }
 
     @Composable
     fun Dialogs() {
         when (val d = dialog) {
             null -> {}
+            is FileDialog.PrivateSync -> ConfirmDialog(
+                "Move synced PDF to Private?",
+                "This stops syncing the local file and moves it into Private. Existing copies in Drive and on other devices are still there.",
+                "Move to Private", { dialog = null }
+            ) { dialog = null; setPrivate(d.f, true, confirmed = true) }
             is FileDialog.Rename -> {
                 val f = remember(d) { Field("Name", d.f.name.removeSuffix(".pdf")) }
                 FormDialog("Rename", listOf(f), "Rename", onDismiss = { dialog = null }) {
                     dialog = null
-                    Reader.prepareFileOperation(d.f.path) { scope.launch { val ok = withContext(Dispatchers.IO) { Library.rename(d.f, f.value) }; if (!ok) ctx.toast("Could not rename. A file with that name may already exist.") } }
+                    Reader.prepareFileOperation(d.f.path) { scope.launch { val ok = withContext(Dispatchers.IO) { Drive.leaveSynced(File(d.f.path)) { Library.rename(d.f, f.value) } }; if (!ok) ctx.toast("Could not rename. A file with that name may already exist.") } }
                 }
             }
             is FileDialog.Delete -> ConfirmDialog("Delete this file?", "${d.f.name} will be deleted from your phone. This cannot be undone.", "Delete", { dialog = null }) {
                 Reader.prepareFileOperation(d.f.path) { scope.launch {
-                    val ok = withContext(Dispatchers.IO) { Library.delete(d.f) }
+                    val ok = withContext(Dispatchers.IO) { Drive.leaveSynced(File(d.f.path)) { Library.delete(d.f) } }
                     if (!ok) ctx.toast("Could not delete the file.")
                 } }
             }

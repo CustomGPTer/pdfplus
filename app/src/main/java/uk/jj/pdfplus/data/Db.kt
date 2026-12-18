@@ -5,6 +5,8 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class PdfFile(
     val path: String,
@@ -31,7 +33,7 @@ data class Bookmark(val id: Long, val path: String, val page: Int, val label: St
 data class Collection(val id: Long, val name: String, val count: Int)
 data class TextHit(val path: String, val name: String, val page: Int, val snippet: String)
 
-class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
+class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -46,9 +48,33 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         db.execSQL("CREATE TABLE collections(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)")
         db.execSQL("CREATE TABLE collection_files(cid INTEGER, path TEXT, PRIMARY KEY(cid, path))")
         db.execSQL("CREATE VIRTUAL TABLE pagetext USING fts4(path, page, body, notindexed=path, notindexed=page)")
+        addReadingState(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) addReadingState(db)
+    }
+
+    private fun addReadingState(db: SQLiteDatabase) {
+        for (column in listOf("recentAt", "positionAt", "favouriteAt", "tagsAt", "appearanceAt")) {
+            db.execSQL("ALTER TABLE files ADD COLUMN $column INTEGER NOT NULL DEFAULT 0")
+        }
+        db.execSQL("""
+            UPDATE files SET recentAt=lastOpened, positionAt=lastOpened,
+            favouriteAt=MAX(lastOpened,fav), tagsAt=MAX(lastOpened,CASE WHEN tags!='' THEN 1 ELSE 0 END),
+            appearanceAt=MAX(lastOpened,CASE WHEN colourMode!='' OR viewMode>=0 THEN 1 ELSE 0 END)
+        """.trimIndent())
+        db.execSQL("""
+            CREATE TABLE bookmark_changes(
+                path TEXT NOT NULL, page INTEGER NOT NULL, label TEXT NOT NULL,
+                changed INTEGER NOT NULL, deleted INTEGER NOT NULL, PRIMARY KEY(path,page,label))
+        """.trimIndent())
+        db.execSQL("""
+            INSERT INTO bookmark_changes(path,page,label,changed,deleted)
+            SELECT path,page,COALESCE(label,''),MAX(COALESCE(created,0)),0
+            FROM bookmarks GROUP BY path,page,COALESCE(label,'')
+        """.trimIndent())
+    }
 
     private fun Cursor.toFile() = PdfFile(
         path = getString(0), name = getString(1), size = getLong(2), mtime = getLong(3), pages = getInt(4),
@@ -122,6 +148,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         db.delete("files", "path=?", arrayOf(path))
         db.delete("pagetext", "path=?", arrayOf(path))
         db.delete("bookmarks", "path=?", arrayOf(path))
+        db.delete("bookmark_changes", "path=?", arrayOf(path))
         db.delete("collection_files", "path=?", arrayOf(path))
     }
 
@@ -138,6 +165,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         val db = writableDatabase
         db.execSQL("UPDATE files SET path=?, name=? WHERE path=?", arrayOf(newPath, newName, oldPath))
         db.execSQL("UPDATE bookmarks SET path=? WHERE path=?", arrayOf(newPath, oldPath))
+        db.execSQL("UPDATE bookmark_changes SET path=? WHERE path=?", arrayOf(newPath, oldPath))
         db.execSQL("UPDATE collection_files SET path=? WHERE path=?", arrayOf(newPath, oldPath))
         db.execSQL("UPDATE pagetext SET path=? WHERE path=?", arrayOf(newPath, oldPath))
     }
@@ -147,8 +175,13 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
     }
 
     fun setSource(path: String, source: String) = update(path) { put("source", source) }
-    fun setFavourite(path: String, fav: Boolean) = update(path) { put("fav", if (fav) 1 else 0) }
-    fun setTags(path: String, tags: List<String>) = update(path) { put("tags", tags.joinToString(",")) }
+    fun setFavourite(path: String, fav: Boolean) {
+        changeReading(path, "favouriteAt", "fav!=?", arrayOf(if (fav) "1" else "0")) { put("fav", if (fav) 1 else 0) }
+    }
+    fun setTags(path: String, tags: List<String>) {
+        val value = tags.joinToString(",")
+        changeReading(path, "tagsAt", "tags!=?", arrayOf(value)) { put("tags", value) }
+    }
     fun setPages(path: String, pages: Int) = update(path) { put("pages", pages) }
     fun setIndexed(path: String) = update(path) { put("indexed", 1) }
     fun refreshAfterSave(path: String, size: Long, mtime: Long, pages: Int) {
@@ -160,11 +193,106 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
-    fun markOpened(path: String) = update(path) { put("lastOpened", System.currentTimeMillis()) }
-    fun setOpened(path: String, time: Long) = update(path) { put("lastOpened", time) }
-    fun clearRecent(path: String) = update(path) { put("lastOpened", 0) }
-    fun savePosition(path: String, page: Int, zoom: Float) = update(path) { put("lastPage", page); put("zoom", zoom) }
-    fun saveViewPrefs(path: String, colourMode: String, viewMode: Int) = update(path) { put("colourMode", colourMode); put("viewMode", viewMode) }
+    fun markOpened(path: String) = setOpened(path, System.currentTimeMillis())
+    fun setOpened(path: String, time: Long) =
+        changeReading(path, "recentAt", "lastOpened!=?", arrayOf(time.toString())) { put("lastOpened", time) }
+    fun clearRecent(path: String) = setOpened(path, 0)
+    fun savePosition(path: String, page: Int, zoom: Float) =
+        changeReading(path, "positionAt", "(lastPage!=? OR ABS(zoom-?)>0.0001)", arrayOf(page.toString(), zoom.toString())) {
+            put("lastPage", page); put("zoom", zoom)
+        }
+    fun saveViewPrefs(path: String, colourMode: String, viewMode: Int) =
+        changeReading(path, "appearanceAt", "(colourMode!=? OR viewMode!=?)", arrayOf(colourMode, viewMode.toString())) {
+            put("colourMode", colourMode); put("viewMode", viewMode)
+        }
+
+    private fun changeReading(path: String, clock: String, condition: String, args: Array<String>, change: ContentValues.() -> Unit) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val previous = db.rawQuery("SELECT $clock FROM files WHERE path=?", arrayOf(path)).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0
+            }
+            db.update("files", ContentValues().apply {
+                change()
+                put(clock, maxOf(previous + 1, System.currentTimeMillis()))
+            }, "path=? AND $condition", arrayOf(path, *args))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    private data class ReadingField(val clock: String, val values: Map<String, String>)
+    private val readingFields = listOf(
+        ReadingField("recentAt", mapOf("opened" to "lastOpened")),
+        ReadingField("positionAt", mapOf("page" to "lastPage", "zoom" to "zoom")),
+        ReadingField("favouriteAt", mapOf("fav" to "fav")),
+        ReadingField("tagsAt", mapOf("tags" to "tags")),
+        ReadingField("appearanceAt", mapOf("colour" to "colourMode", "view" to "viewMode")),
+    )
+
+    /** Merge individual fields and bookmark events against the latest local transaction. */
+    internal fun mergeReading(path: String, remote: JSONObject?): JSONObject? {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val file = file(path)?.takeIf { it.source == "phone" || it.source == "drive" } ?: return null
+            val local = JSONObject().put("name", file.name).put("opened", file.lastOpened)
+                .put("page", file.lastPage).put("zoom", file.zoom.toDouble()).put("fav", file.favourite)
+                .put("tags", file.tags).put("colour", file.colourMode).put("view", file.viewMode)
+            val columns = readingFields.joinToString(",") { it.clock }
+            db.rawQuery("SELECT $columns FROM files WHERE path=?", arrayOf(path)).use { c ->
+                check(c.moveToFirst())
+                readingFields.forEachIndexed { index, field ->
+                    val clock = c.getLong(index)
+                    val incoming = remote?.optLong(field.clock, remote.optLong("opened")) ?: 0
+                    val complete = remote != null && field.values.keys.all(remote::has)
+                    val localValue = field.values.keys.joinToString("\u0000") { local.optString(it) }
+                    val remoteValue = field.values.keys.joinToString("\u0000") { remote?.optString(it).orEmpty() }
+                    if (complete && incoming > 0 && (incoming > clock || (incoming == clock && remoteValue > localValue))) {
+                        checkNotNull(remote)
+                        val values = ContentValues()
+                        for ((json, column) in field.values) {
+                            when (json) {
+                                "fav" -> { val value = remote.optBoolean(json); values.put(column, if (value) 1 else 0); local.put(json, value) }
+                                "zoom" -> { val value = remote.optDouble(json, 1.0).let { if (it.isFinite()) it.coerceIn(1.0, 16.0) else 1.0 }; values.put(column, value); local.put(json, value) }
+                                "opened" -> { val value = remote.optLong(json).coerceAtLeast(0); values.put(column, value); local.put(json, value) }
+                                "page", "view" -> { val value = remote.optInt(json).coerceAtLeast(if (json == "page") 0 else -1); values.put(column, value); local.put(json, value) }
+                                else -> { val value = remote.optString(json); values.put(column, value); local.put(json, value) }
+                            }
+                        }
+                        values.put(field.clock, incoming)
+                        db.update("files", values, "path=?", arrayOf(path))
+                        local.put(field.clock, incoming)
+                    } else local.put(field.clock, clock)
+                }
+            }
+            val events = remote?.optJSONArray("markEvents") ?: remote?.optJSONArray("marks")
+            for (i in 0 until (events?.length() ?: 0)) {
+                val item = events?.optJSONObject(i) ?: continue
+                val page = item.optInt("page", -1)
+                if (page < 0) continue
+                val label = item.optString("label")
+                val changed = item.optLong("changed", item.optLong("created")).coerceAtLeast(0)
+                val deleted = item.optBoolean("deleted")
+                val current = bookmarkEvent(db, path, page, label)
+                if (current == null || changed > current.first || (changed == current.first && deleted && !current.second)) {
+                    writeBookmarkEvent(db, path, page, label, changed, deleted)
+                }
+            }
+            val active = JSONArray()
+            val changes = JSONArray()
+            db.rawQuery("SELECT page,label,changed,deleted FROM bookmark_changes WHERE path=? ORDER BY page,label", arrayOf(path)).use { c ->
+                while (c.moveToNext()) {
+                    val item = JSONObject().put("page", c.getInt(0)).put("label", c.getString(1)).put("created", c.getLong(2))
+                    if (c.getInt(3) == 0) active.put(JSONObject(item.toString()))
+                    changes.put(item.put("changed", c.getLong(2)).put("deleted", c.getInt(3) != 0))
+                }
+            }
+            local.put("marks", active).put("markEvents", changes)
+            db.setTransactionSuccessful()
+            return local.takeIf { active.length() > 0 || changes.length() > 0 || readingFields.any { field -> it.optLong(field.clock) > 0 } }
+        } finally { db.endTransaction() }
+    }
 
     // Bookmarks
     fun bookmarks(path: String): List<Bookmark> {
@@ -183,15 +311,50 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         return out
     }
 
-    fun addBookmark(path: String, page: Int, label: String, created: Long = System.currentTimeMillis()) {
-        writableDatabase.insert("bookmarks", null, ContentValues().apply {
-            put("path", path); put("page", page); put("label", label); put("created", created)
-        })
+    private fun bookmarkEvent(db: SQLiteDatabase, path: String, page: Int, label: String): Pair<Long, Boolean>? =
+        db.rawQuery("SELECT changed,deleted FROM bookmark_changes WHERE path=? AND page=? AND label=?", arrayOf(path, page.toString(), label)).use { c ->
+            if (c.moveToFirst()) c.getLong(0) to (c.getInt(1) != 0) else null
+        }
+
+    private fun writeBookmarkEvent(db: SQLiteDatabase, path: String, page: Int, label: String, changed: Long, deleted: Boolean) {
+        db.execSQL("INSERT OR REPLACE INTO bookmark_changes(path,page,label,changed,deleted) VALUES(?,?,?,?,?)",
+            arrayOf(path, page, label, changed, if (deleted) 1 else 0))
+        val args = arrayOf(path, page.toString(), label)
+        if (deleted) db.delete("bookmarks", "path=? AND page=? AND COALESCE(label,'')=?", args)
+        else if (!db.rawQuery("SELECT 1 FROM bookmarks WHERE path=? AND page=? AND COALESCE(label,'')=? LIMIT 1", args).use { it.moveToFirst() }) {
+            db.execSQL("INSERT INTO bookmarks(path,page,label,created) VALUES(?,?,?,?)", arrayOf(path, page, label, changed))
+        }
     }
 
-    fun deleteBookmark(id: Long) { writableDatabase.delete("bookmarks", "id=?", arrayOf(id.toString())) }
-    fun deleteBookmarkAt(path: String, page: Int) { writableDatabase.delete("bookmarks", "path=? AND page=?", arrayOf(path, page.toString())) }
-    fun clearBookmarks(path: String) { writableDatabase.delete("bookmarks", "path=?", arrayOf(path)) }
+    private fun bookmarkTransaction(block: (SQLiteDatabase) -> Unit) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try { block(db); db.setTransactionSuccessful() } finally { db.endTransaction() }
+    }
+
+    fun addBookmark(path: String, page: Int, label: String, created: Long = System.currentTimeMillis()) = bookmarkTransaction { db ->
+        val old = bookmarkEvent(db, path, page, label)
+        if (old?.second != false) writeBookmarkEvent(db, path, page, label, maxOf(created, (old?.first ?: -1) + 1), false)
+    }
+
+    fun deleteBookmark(id: Long) = bookmarkTransaction { db ->
+        val entry = db.rawQuery("SELECT path,page,COALESCE(label,'') FROM bookmarks WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) Triple(c.getString(0), c.getInt(1), c.getString(2)) else null
+        }
+        entry?.let { (path, page, label) -> deleteMark(db, path, page, label) }
+    }
+
+    private fun deleteMark(db: SQLiteDatabase, path: String, page: Int, label: String) {
+        val old = bookmarkEvent(db, path, page, label)
+        writeBookmarkEvent(db, path, page, label, maxOf(System.currentTimeMillis(), (old?.first ?: -1) + 1), true)
+    }
+
+    fun deleteBookmarkAt(path: String, page: Int) = bookmarkTransaction { db ->
+        bookmarks(path).filter { it.page == page }.forEach { deleteMark(db, path, it.page, it.label) }
+    }
+    fun clearBookmarks(path: String) = bookmarkTransaction { db ->
+        bookmarks(path).forEach { deleteMark(db, path, it.page, it.label) }
+    }
 
     // Collections
     fun collections(): List<Collection> {

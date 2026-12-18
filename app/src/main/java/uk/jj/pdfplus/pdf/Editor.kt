@@ -2,6 +2,7 @@ package uk.jj.pdfplus.pdf
 
 import android.graphics.Color
 import android.graphics.RectF
+import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.ColorSpace
 import com.artifex.mupdf.fitz.DefaultColorSpaces
 import com.artifex.mupdf.fitz.Device
@@ -297,8 +298,8 @@ object PageOps {
         target.put("Annots", annotations)
     }
 
-    fun insertFrom(d: PdfDoc, at: Int, path: String) = d.operation("Insert pages") { pdf ->
-        val o = PdfTools.openPdf(path)
+    fun insertFrom(d: PdfDoc, at: Int, path: String, password: String? = null) = d.operation("Insert pages") { pdf ->
+        val o = PdfTools.openPdf(path, password, Document.PERMISSION_ASSEMBLE)
         try { for (i in 0 until o.countPages()) pdf.graftPage(at + i, o, i) } finally { o.destroy() }
     }
 

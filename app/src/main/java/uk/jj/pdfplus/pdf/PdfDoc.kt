@@ -84,7 +84,7 @@ fun FloatArray.quadBounds() = RectF(
  * One open document. Every method must run on the [uk.jj.pdfplus.Mu] thread (or, for library work,
  * on a handle opened on MuBg) because MuPDF documents are not re-entrant.
  */
-class PdfDoc private constructor(val path: String, private var doc: Document, private var password: String?) {
+class PdfDoc private constructor(val path: String, private var doc: Document, private var password: String?, private var revision: ByteArray?) {
     var pdf: PDFDocument? = if (doc.isPDF) doc.asPDF() else null
         private set
     var pageCount: Int = doc.countPages()
@@ -120,6 +120,9 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     val hasChanges: Boolean get() = pendingSave || pdf?.hasUnsavedChanges() == true
     val canUndo: Boolean get() = pdf?.canUndo() == true
     val canRedo: Boolean get() = pdf?.canRedo() == true
+    val revisionId: String get() = revision?.joinToString("") { "%02x".format(it) }.orEmpty()
+    val signatureCount: Int get() = pdf?.countSignatures() ?: 0
+    fun pageReferences(): List<Int>? = pdf?.let { p -> (0 until p.countPages()).map { p.findPage(it).asIndirect() } }
     val title: String get() = runCatching { doc.getMetaData(Document.META_INFO_TITLE) }.getOrNull().orEmpty()
 
     init {
@@ -237,6 +240,25 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
             if (sb.isNotBlank()) out.add(Para(sb.toString(), b.bbox.toRectF()))
         }
         return out
+    }
+
+    internal fun textWords(i: Int): List<Para> = buildList {
+        for (block in text(i).blocks) for (line in block.lines ?: continue) {
+            val word = StringBuilder()
+            val box = RectF()
+            fun finishWord() {
+                if (word.isNotEmpty() && !box.isEmpty) add(Para(word.toString(), RectF(box)))
+                word.setLength(0)
+                box.setEmpty()
+            }
+            for (glyph in line.chars ?: continue) {
+                if (Character.isWhitespace(glyph.c)) finishWord() else {
+                    word.appendCodePoint(glyph.c)
+                    box.union(glyph.quad.toArray().quadBounds())
+                }
+            }
+            finishWord()
+        }
     }
 
     fun search(i: Int, needle: String, caseSensitive: Boolean = false, wholeWord: Boolean = false): List<List<FloatArray>> {
@@ -627,7 +649,7 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         val p = checkNotNull(pdf)
         val temporary = File.createTempFile("draft-", ".pdf", target.parentFile)
         try {
-            val incremental = signed && !requiresFullSave && p.canBeSavedIncrementally()
+            val incremental = signed && !requiresFullSave && p.canBeSavedIncrementally() && (signedDraft != null || sourceMatches())
             if (incremental) (signedDraft ?: File(path)).copyTo(temporary, overwrite = true)
             pendingSave = true
             p.save(temporary.path, when { incremental -> "incremental"; requiresFullSave -> "garbage=4,compress,encrypt=keep"; else -> "compress,encrypt=keep" })
@@ -674,32 +696,58 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
         }
     }
 
-    /** Saves a clean full copy to [target]. If [target] is this document's own file it is replaced safely and reopened. */
-    fun saveAs(target: String, options: String = "garbage=2,compress") {
-        val p = pdf ?: return
+    private fun sourceMatches(): Boolean = revision?.let { expected ->
+        runCatching { FileRevision.digest(File(path)).contentEquals(expected) }.getOrDefault(false)
+    } == true
+
+    /** An unmodified copy preserves the original bytes, including existing digital signatures. */
+    fun saveAs(target: String, options: String = "garbage=2,compress", rewrite: Boolean = false) {
+        val p = checkNotNull(pdf)
+        val source = File(path).canonicalFile
         val dest = File(target).canonicalFile
-        val same = dest == File(path).canonicalFile
-        if (hasChanges) pendingSave = true
-        val safeOptions = (if (requiresFullSave) "garbage=4,compress" else options) + ",encrypt=keep"
+        val same = dest == source
+        if (same && !sourceMatches()) throw SourceChanged()
+        val changed = hasChanges
         val tmp = File.createTempFile("pdfplus-", ".saving.pdf", dest.parentFile)
         try {
-            if (options == "incremental" && !requiresFullSave) (signedDraft ?: File(path)).copyTo(tmp, overwrite = true)
-            p.save(tmp.absolutePath, safeOptions)
+            if (!same && !rewrite && !changed && !p.wasRepaired()) {
+                if (!sourceMatches()) throw SourceChanged()
+                source.copyTo(tmp, overwrite = true)
+                if (!FileRevision.digest(tmp).contentEquals(checkNotNull(revision))) throw SourceChanged()
+            } else {
+                if (changed) pendingSave = true
+                val incremental = !requiresFullSave && p.canBeSavedIncrementally() &&
+                    (options == "incremental" || (!same && !rewrite && signatureCount > 0)) &&
+                    (signedDraft != null || sourceMatches())
+                if (incremental) {
+                    (signedDraft ?: source).copyTo(tmp, overwrite = true)
+                    if (signedDraft == null && !FileRevision.digest(tmp).contentEquals(checkNotNull(revision))) throw SourceChanged()
+                }
+                val writeOptions = when {
+                    incremental -> "incremental"
+                    requiresFullSave -> "garbage=4,compress"
+                    options == "incremental" -> "garbage=2,compress"
+                    else -> options
+                }
+                p.save(tmp.absolutePath, "$writeOptions,encrypt=keep")
+            }
             check(tmp.length() > 0) { "The saved document was empty" }
-            val verify = Document.openDocument(tmp.absolutePath)
-            try {
-                check(!verify.needsPassword() || password?.let { verify.authenticatePassword(it) } == true) { "Saved document could not be authenticated" }
-                check(verify.countPages() == p.countPages()) { "Saved page count does not match" }
-            } finally { verify.destroy() }
+            verifySaved(tmp, p.countPages())
             java.io.RandomAccessFile(tmp, "rw").use { it.fd.sync() }
-            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            val savedRevision = if (same) FileRevision.digest(tmp) else null
+            if (same && !sourceMatches()) throw SourceChanged()
             if (same) {
+                Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                revision = savedRevision
                 dropCaches()
                 doc.destroy()
                 reopen()
                 requiresFullSave = false
                 pendingSave = false
                 signedDraft = null
+            } else {
+                // Callers choose an unused name. Do not replace a copy created in the meantime.
+                Files.move(tmp.toPath(), dest.toPath())
             }
         } finally { tmp.delete() }
     }
@@ -713,15 +761,19 @@ class PdfDoc private constructor(val path: String, private var doc: Document, pr
     }
 
     companion object {
-        fun open(path: String, password: String? = null): PdfDoc {
+        fun open(path: String, password: String? = null, trackRevision: Boolean = true): PdfDoc {
+            val source = File(path)
+            val before = FileRevision.attributes(source)
+            val revision = if (trackRevision) FileRevision.digest(source) else null
             val d = Document.openDocument(path)
-            if (d.needsPassword()) {
-                if (password == null || !d.authenticatePassword(password)) {
-                    d.destroy()
-                    throw NeedsPassword()
-                }
+            try {
+                if (d.needsPassword() && (password == null || !d.authenticatePassword(password))) throw NeedsPassword()
+                if (!FileRevision.sameFile(before, FileRevision.attributes(source))) throw SourceChanged()
+                return PdfDoc(path, d, password, revision)
+            } catch (e: Throwable) {
+                runCatching { d.destroy() }
+                throw e
             }
-            return PdfDoc(path, d, password)
         }
     }
 }

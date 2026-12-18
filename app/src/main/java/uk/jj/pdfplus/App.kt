@@ -44,10 +44,25 @@ class App : Application() {
         fun workFile(name: String): File = File(File(instance.cacheDir, "work").apply { mkdirs() }, name)
         fun thumbDir(): File = File(instance.cacheDir, "thumbs").apply { mkdirs() }
         fun privateDir(): File = File(instance.filesDir, "private").apply { mkdirs() }
+        private fun publicOutput() =
+            File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOCUMENTS), "PDF+")
+
+        private fun appOutput() = File(instance.getExternalFilesDir(null) ?: instance.filesDir, "PDF+")
+
         fun outputDir(): File {
-            val d = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOCUMENTS), "PDF+")
-            if (!d.exists() && !d.mkdirs()) return File(instance.getExternalFilesDir(null), "PDF+").apply { mkdirs() }
-            return d
+            val shared = publicOutput()
+            if (android.os.Environment.isExternalStorageManager() &&
+                (shared.isDirectory || shared.mkdirs()) && shared.canWrite()) return shared
+            return appOutput().also { check(it.isDirectory || it.mkdirs()) { "The output folder is unavailable" } }
+        }
+
+        fun outputRoots(): List<File> = listOf(publicOutput(), appOutput(), File(instance.filesDir, "PDF+"))
+
+        fun outputLocation(file: File): String {
+            val path = file.absoluteFile
+            val shared = publicOutput().absoluteFile
+            if (path.toPath().startsWith(shared.toPath())) return "Documents/PDF+/" + path.relativeTo(shared).path
+            return path.absolutePath
         }
     }
 }
@@ -70,6 +85,7 @@ class Prefs(private val sp: SharedPreferences) {
     fun set(k: String, v: Float) { sp.edit().putFloat(k, v).apply(); stamp(k); touch() }
     fun set(k: String, v: Long) { sp.edit().putLong(k, v).apply(); touch() }
     fun all(): Map<String, *> = sp.all
+    fun persist(k: String, v: Boolean): Boolean = sp.edit().putBoolean(k, v).commit()
     fun remove(k: String) { sp.edit().remove(k).apply(); touch() }
 
     // Named settings

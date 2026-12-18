@@ -59,12 +59,12 @@ object PdfTools {
 
     // ---------- Pages ----------
 
-    fun merge(inputs: List<String>, out: String, progress: (Int, Int) -> Unit = { _, _ -> }) {
+    fun merge(inputs: List<String>, out: String, progress: (Int, Int) -> Unit = { _, _ -> }, passwords: Map<String, String> = emptyMap()) {
         val dst = PDFDocument()
         try {
             inputs.forEachIndexed { n, p ->
                 progress(n, inputs.size)
-                val src = openPdf(p, permission = Document.PERMISSION_ASSEMBLE)
+                val src = openPdf(p, passwords[p], Document.PERMISSION_ASSEMBLE)
                 try { for (i in 0 until src.countPages()) { uk.jj.pdfplus.ui.ToolJobs.checkpoint(); dst.graftPage(-1, src, i) } } finally { src.destroy() }
             }
             dst.save(out, SAVE)
@@ -82,8 +82,8 @@ object PdfTools {
     }
 
     /** Splits into files of [every] pages each. Returns the files written. */
-    fun split(input: String, every: Int, outDir: File, baseName: String): List<File> {
-        val src = openPdf(input, permission = Document.PERMISSION_ASSEMBLE)
+    fun split(input: String, every: Int, outDir: File, baseName: String, password: String? = null): List<File> {
+        val src = openPdf(input, password, Document.PERMISSION_ASSEMBLE)
         val out = ArrayList<File>()
         try {
             val n = src.countPages()
@@ -229,8 +229,8 @@ object PdfTools {
     }
 
     /** position: 0 = bottom centre, 1 = bottom right, 2 = bottom left, 3 = top centre, 4 = top right, 5 = top left. */
-    fun pageNumbers(input: String, out: String, position: Int, start: Int, format: String, size: Float, skipFirst: Boolean) {
-        val doc = openPdf(input)
+    fun pageNumbers(input: String, out: String, position: Int, start: Int, format: String, size: Float, skipFirst: Boolean, password: String? = null) {
+        val doc = openPdf(input, password)
         val font = Font("Helvetica")
         try {
             val fo = doc.addSimpleFont(font, 0)
@@ -265,8 +265,8 @@ object PdfTools {
         }
     }
 
-    fun headerFooter(input: String, out: String, header: String, footer: String, size: Float) {
-        val doc = openPdf(input)
+    fun headerFooter(input: String, out: String, header: String, footer: String, size: Float, password: String? = null) {
+        val doc = openPdf(input, password)
         val font = Font("Helvetica")
         try {
             val fo = doc.addSimpleFont(font, 0)
@@ -281,8 +281,8 @@ object PdfTools {
         } finally { font.destroy(); doc.destroy() }
     }
 
-    fun watermark(input: String, out: String, text: String, size: Float, opacity: Float, angle: Float, color: Int) {
-        val doc = openPdf(input)
+    fun watermark(input: String, out: String, text: String, size: Float, opacity: Float, angle: Float, color: Int, password: String? = null) {
+        val doc = openPdf(input, password)
         val font = Font("Helvetica-Bold")
         try {
             val fo = doc.addSimpleFont(font, 0)
@@ -371,7 +371,7 @@ object PdfTools {
             textOverlay(doc, pageNo) { canvas ->
                 val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                     this.color = color; textSize = size
-                    typeface = android.graphics.Typeface.create(if (fontName.contains("Times")) "serif" else if (fontName.contains("Courier")) "monospace" else "sans-serif", if (fontName.contains("Bold")) 1 else 0)
+                    typeface = android.graphics.Typeface.create(if (fontName.contains("Times")) "serif" else if (fontName.contains("Courier")) "monospace" else "sans-serif", if (fontName.contains("Bold")) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
                 }
                 canvas.drawText(text, x, baseline, paint)
             }
@@ -455,9 +455,9 @@ object PdfTools {
     // ---------- Compress ----------
 
     /** level 0 = light, 1 = balanced, 2 = smallest. Returns bytes saved (may be negative: caller keeps the original then). */
-    fun compress(input: String, out: String, level: Int, progress: (Int, Int) -> Unit = { _, _ -> }): Long {
+    fun compress(input: String, out: String, level: Int, progress: (Int, Int) -> Unit = { _, _ -> }, password: String? = null): Long {
         if (level == 3) {
-            val doc = openPdf(input)
+            val doc = openPdf(input, password)
             try {
                 doc.save(out, "garbage=4,compress,compress-fonts,compress-images")
             } finally { doc.destroy() }
@@ -465,7 +465,7 @@ object PdfTools {
         }
         val quality = intArrayOf(82, 68, 50)[level]
         val maxDim = intArrayOf(2400, 1600, 1100)[level]
-        val doc = openPdf(input)
+        val doc = openPdf(input, password)
         try {
             val n = doc.countObjects()
             for (num in 1 until n) {
@@ -513,8 +513,8 @@ object PdfTools {
 
     // ---------- Convert ----------
 
-    fun toImages(input: String, outDir: File, baseName: String, dpi: Int, jpeg: Boolean, pages: List<Int>? = null, progress: (Int, Int) -> Unit = { _, _ -> }): List<File> {
-        val d = PdfDoc.open(input)
+    fun toImages(input: String, outDir: File, baseName: String, dpi: Int, jpeg: Boolean, pages: List<Int>? = null, progress: (Int, Int) -> Unit = { _, _ -> }, password: String? = null): List<File> {
+        val d = PdfDoc.open(input, password, trackRevision = false)
         val out = ArrayList<File>()
         try {
             require(d.copyAllowed) { "This PDF restricts copying" }
@@ -542,12 +542,23 @@ object PdfTools {
         var sample = 1
         while (max(bounds.outWidth, bounds.outHeight) / sample > maxDim * 1.25f) sample *= 2
         var bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-        val rot = runCatching {
-            when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) { 6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f }
-        }.getOrDefault(0f)
-        if (rot != 0f) {
-            val m = android.graphics.Matrix().apply { postRotate(rot) }
-            val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true); bmp.recycle(); bmp = r
+        val orientation = runCatching {
+            ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val matrix = android.graphics.Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.setScale(-1f, 1f); matrix.postRotate(-90f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.setScale(-1f, 1f); matrix.postRotate(90f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+        }
+        if (!matrix.isIdentity) {
+            val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (transformed !== bmp) bmp.recycle()
+            bmp = transformed
         }
         return bmp
     }
@@ -610,9 +621,10 @@ object PdfTools {
     }
 
     /** Converts anything the engine can lay out (text, HTML, EPUB, XPS, images, basic Office files) into a PDF. */
-    fun anyToPdf(input: String, out: String) {
+    fun anyToPdf(input: String, out: String, password: String? = null) {
         val d = Document.openDocument(input)
         try {
+            if (d.needsPassword() && (password == null || !d.authenticatePassword(password))) throw NeedsPassword()
             require(d.hasPermission(Document.PERMISSION_COPY)) { "This file restricts conversion" }
             if (d.isReflowable) d.layout(595f, 842f, 11f)
             val w = DocumentWriter(out, "pdf", "compress")
@@ -629,7 +641,7 @@ object PdfTools {
     }
 
     fun toText(input: String, out: String, password: String? = null) {
-        val d = PdfDoc.open(input, password)
+        val d = PdfDoc.open(input, password, trackRevision = false)
         try {
             require(d.copyAllowed) { "This PDF restricts copying" }
             File(out).bufferedWriter().use { w ->

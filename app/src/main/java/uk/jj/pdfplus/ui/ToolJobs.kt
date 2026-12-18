@@ -71,7 +71,7 @@ internal object ToolJobs {
                 published.filter { it.extension.equals("pdf", true) }.forEach { Library.register(it) }
                 result = ToolResult(published, output.message, output.mime)
             } catch (_: CancellationException) { result = ToolResult(emptyList(), "Operation cancelled before export.") }
-            catch (e: Exception) { result = ToolResult(emptyList(), if (e is NeedsPassword) "This PDF needs a password. Open an authorised copy first." else e.message ?: "Could not finish the operation.") }
+            catch (e: Exception) { result = ToolResult(emptyList(), if (e is NeedsPassword) "The PDF password no longer matches this file. Select the current copy and try again." else e.message ?: "Could not finish the operation.") }
             finally { val directory = staging; staging = null; kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { directory?.deleteRecursively() }; busy = null; app.stopService(service) }
         }
     }

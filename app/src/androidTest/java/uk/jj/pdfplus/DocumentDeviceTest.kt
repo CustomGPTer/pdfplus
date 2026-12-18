@@ -43,6 +43,118 @@ class DocumentDeviceTest {
         read(original) { assertTrue(it.annots(0).any { a -> a.contents == "Site note" }) }
     }
 
+    @Test fun externalRevisionCannotBeReplacedByStaleEdits() {
+        val original = blank(1)
+        val updated = File(work, "external.pdf")
+        val separate = File(work, "my-edits.pdf")
+        PdfTools.headerFooter(original.path, updated.path, "External revision", "", 14f)
+        read(original) { pdf ->
+            pdf.addNote(0, 35f, 35f, "My note", android.graphics.Color.BLUE)
+            Files.move(updated.toPath(), original.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            assertTrue(runCatching { pdf.save() }.exceptionOrNull() is SourceChanged)
+            assertTrue(pdf.hasChanges)
+            pdf.saveAs(separate.path)
+        }
+        read(original) { assertTrue(it.pageText(0).contains("External revision")) }
+        read(separate) { assertTrue(it.annots(0).any { note -> note.contents == "My note" }) }
+    }
+
+    @Test fun passwordIsUsedByToolsAndPermissionsStillApply() {
+        val original = blank(2)
+        val protected = File(work, "protected.pdf")
+        val password = "Readable-42"
+        PdfTools.protect(original.path, protected.path, password, "Owner Key 78", true, false, false, false)
+        assertTrue(runCatching { PdfTools.split(protected.path, 1, work, "wrong", "invalid") }.exceptionOrNull() is NeedsPassword)
+        assertTrue(runCatching { PdfTools.toText(protected.path, File(work, "no-copy.txt").path, password) }.isFailure)
+        val parts = PdfTools.split(protected.path, 1, work, "owner-parts", "Owner Key 78")
+        assertEquals(2, parts.size)
+        val merged = File(work, "owner-merge.pdf")
+        PdfTools.merge(listOf(protected.path, parts.first().path), merged.path, passwords = mapOf(protected.path to "Owner Key 78"))
+        read(merged) { assertEquals(3, it.pageCount) }
+    }
+
+    @Test fun readingStateMergesIndependentChangesAndBookmarkRemoval() {
+        val file = blank()
+        val db = App.db
+        try {
+            db.ensure(file.path, file.name, file.length(), file.lastModified())
+            db.setOpened(file.path, 5)
+            db.setFavourite(file.path, true)
+            db.addBookmark(file.path, 0, "Sheet one")
+            val snapshot = checkNotNull(db.mergeReading(file.path, null))
+            db.deleteBookmarkAt(file.path, 0)
+            val remote = org.json.JSONObject().put("opened", 5).put("page", 1).put("zoom", 2.5)
+                .put("positionAt", System.currentTimeMillis() + 1000)
+                .put("marks", snapshot.getJSONArray("marks"))
+            val merged = checkNotNull(db.mergeReading(file.path, remote))
+            assertTrue(merged.getBoolean("fav"))
+            assertEquals(1, merged.getInt("page"))
+            assertEquals(2.5, merged.getDouble("zoom"), 0.001)
+            assertTrue(db.bookmarks(file.path).isEmpty())
+            assertTrue(merged.getJSONArray("markEvents").getJSONObject(0).getBoolean("deleted"))
+        } finally { db.remove(file.path) }
+    }
+
+    @Test fun calibrationFollowsPageReorderAndSurvivesSave() {
+        val original = blank(2)
+        val prefs = "page-scales:${original.path}"
+        try {
+            read(original) { pdf ->
+                val calibration = uk.jj.pdfplus.reader.PageCalibration(original.path)
+                calibration.open(pdf.pageReferences().orEmpty(), pdf.revisionId)
+                calibration.set(0, "1.25|m")
+                calibration.set(1, "2.5|ft")
+                PageOps.arrange(pdf, listOf(1, 0))
+                val beforeSave = pdf.pageReferences().orEmpty()
+                calibration.reorder(beforeSave)
+                assertEquals("2.5|ft", calibration.get(0))
+                assertEquals("1.25|m", calibration.get(1))
+                pdf.save()
+                calibration.saved(beforeSave, pdf.pageReferences().orEmpty(), pdf.revisionId)
+            }
+            read(original) { pdf ->
+                val calibration = uk.jj.pdfplus.reader.PageCalibration(original.path)
+                calibration.open(pdf.pageReferences().orEmpty(), pdf.revisionId)
+                assertEquals("2.5|ft", calibration.get(0))
+                assertEquals("1.25|m", calibration.get(1))
+            }
+        } finally { App.prefs.remove(prefs) }
+    }
+
+    @Test fun exifOrientationTransformsAllFourCorners() {
+        val reference = listOf(android.graphics.Color.RED, android.graphics.Color.GREEN, android.graphics.Color.BLUE, android.graphics.Color.YELLOW)
+        val expected = listOf("0123", "1032", "3210", "2301", "0213", "2031", "3120", "1302")
+        for ((index, order) in expected.withIndex()) {
+            val input = File(work, "orientation-${index + 1}.jpg")
+            val raw = android.graphics.Bitmap.createBitmap(100, 60, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(raw)
+            val paint = android.graphics.Paint()
+            reference.forEachIndexed { corner, colour ->
+                paint.color = colour
+                val left = (corner % 2) * 50f
+                val top = (corner / 2) * 30f
+                canvas.drawRect(left, top, left + 50f, top + 30f, paint)
+            }
+            input.outputStream().use { raw.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, it) }
+            raw.recycle()
+            android.media.ExifInterface(input.path).apply {
+                setAttribute(android.media.ExifInterface.TAG_ORIENTATION, (index + 1).toString()); saveAttributes()
+            }
+            val output = checkNotNull(PdfTools.loadUpright(input.path, 200))
+            try {
+                assertEquals(if (index >= 4) 60 else 100, output.width)
+                assertEquals(if (index >= 4) 100 else 60, output.height)
+                fun distance(a: Int, b: Int) = kotlin.math.abs(android.graphics.Color.red(a)-android.graphics.Color.red(b)) +
+                    kotlin.math.abs(android.graphics.Color.green(a)-android.graphics.Color.green(b)) +
+                    kotlin.math.abs(android.graphics.Color.blue(a)-android.graphics.Color.blue(b))
+                val corners = listOf(5 to 5, output.width - 6 to 5, 5 to output.height - 6, output.width - 6 to output.height - 6)
+                assertEquals("EXIF ${index + 1}", order, corners.joinToString("") { (x, y) ->
+                    reference.indices.minBy { distance(output.getPixel(x, y), reference[it]) }.toString()
+                })
+            } finally { output.recycle() }
+        }
+    }
+
     @Test fun splitDoesNotReplaceExistingAndMergeRestoresPageCount() {
         val original = blank(3)
         val first = PdfTools.split(original.path, 2, work, "part")
@@ -182,11 +294,14 @@ class DocumentDeviceTest {
         val original = File(work, "scans.pdf")
         val searchable = File(work, "searchable.pdf")
         PdfTools.imagesToPdf(listOf(picture.path, picture.path), original.path, true)
-        val count = kotlinx.coroutines.runBlocking { uk.jj.pdfplus.extras.Ocr.makeSearchable(original.path, searchable.path, { _, _ -> }, range = "2") }
+        val mixed = File(work, "mixed.pdf")
+        PdfTools.headerFooter(original.path, mixed.path, "EXISTING HEADER", "", 16f)
+        val count = kotlinx.coroutines.runBlocking { uk.jj.pdfplus.extras.Ocr.makeSearchable(mixed.path, searchable.path, { _, _ -> }, range = "2") }
         assertEquals(1, count)
         read(searchable) { pdf ->
-            assertTrue(pdf.pageText(0).isBlank())
+            assertFalse(pdf.pageText(0).contains("SITE", ignoreCase = true))
             assertTrue(pdf.pageText(1).contains("SITE", ignoreCase = true))
+            assertEquals(1, Regex("EXISTING", RegexOption.IGNORE_CASE).findAll(pdf.pageText(1)).count())
         }
     }
 
@@ -208,12 +323,67 @@ class DocumentDeviceTest {
                 pdf.save()
             }
         } finally { signer.destroy() }
-        read(original) { pdf ->
+        val copy = File(work, "signed-copy.pdf")
+        read(original) { it.saveAs(copy.path) }
+        assertArrayEquals(original.readBytes(), copy.readBytes())
+        read(copy) { pdf ->
             val widget = checkNotNull(pdf.rawWidget(0, 0))
             assertTrue(widget.isSigned)
             val report = uk.jj.pdfplus.sign.SignatureCheck.report(widget)
             assertTrue(report, report.contains("Signed content matches its signature"))
             assertTrue(report, report.contains("could not be established"))
+        }
+    }
+
+    @Test fun closingAnOpeningTabDoesNotPublishItsDocument() {
+        val original = blank()
+        val monitor = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+        var closing: uk.jj.pdfplus.reader.Session? = null
+        monitor.runOnMainSync {
+            Reader.open(original.path)
+            closing = checkNotNull(Reader.current)
+            Reader.closeTab(checkNotNull(closing), discard = true)
+        }
+        repeat(100) {
+            var closed = false
+            monitor.runOnMainSync { closed = Reader.sessions.none { it === closing } && closing?.doc == null }
+            if (closed) {
+                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(Mu) { } }
+                monitor.waitForIdleSync()
+                assertNull(closing?.doc)
+                assertFalse(Reader.hasOpenFile(original))
+                return
+            }
+            Thread.sleep(50)
+        }
+        fail("Closing tab was not removed")
+    }
+
+    @Test fun leavingSyncPersistsAnOptOutOnlyAfterSuccessfulMove() {
+        val original = blank()
+        val db = App.db
+        val drive = uk.jj.pdfplus.extras.Drive
+        val file = File(drive.syncedDir(), work.name + ".pdf")
+        val key = "syncExcluded:${file.name}"
+        original.copyTo(file)
+        db.ensure(file.path, file.name, file.length(), file.lastModified())
+        val record = checkNotNull(db.file(file.path))
+        try {
+            kotlinx.coroutines.runBlocking {
+                assertFalse(drive.leaveSynced(file) { false })
+                assertFalse(App.prefs.bool(key))
+                assertTrue(drive.leaveSynced(file) { uk.jj.pdfplus.data.Library.setPrivate(record, true) })
+            }
+            assertTrue(App.prefs.bool(key))
+            assertFalse(file.exists())
+            assertTrue(File(App.privateDir(), file.name).isFile)
+        } finally {
+            file.delete()
+            val private = File(App.privateDir(), file.name)
+            private.delete()
+            db.remove(file.path)
+            db.remove(private.path)
+            App.prefs.remove(key)
         }
     }
 

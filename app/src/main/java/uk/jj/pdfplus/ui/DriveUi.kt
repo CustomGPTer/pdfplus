@@ -1,6 +1,6 @@
 package uk.jj.pdfplus.ui
 
-import android.app.Activity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -42,9 +42,13 @@ import uk.jj.pdfplus.reader.Reader
 /** Returns a function that signs in to Google (showing Google's own consent screen when needed). */
 @Composable
 fun rememberDriveSignIn(onToken: (String?) -> Unit): () -> Unit {
-    val activity = LocalContext.current as Activity
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res -> onToken(Drive.fromConsent(activity, res.data)) }
-    return { Drive.signIn(activity, { launcher.launch(it) }, onToken) }
+    val activity = LocalActivity.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        onToken(activity?.let { Drive.fromConsent(it, result.data) })
+    }
+    return {
+        if (activity == null) onToken(null) else Drive.signIn(activity, { launcher.launch(it) }, onToken)
+    }
 }
 
 private fun chosenFolders(): List<Pair<String, String>> = App.prefs.driveFolders.lines().mapNotNull { l -> l.split('\t').takeIf { it.size == 2 }?.let { it[0] to it[1] } }
@@ -80,8 +84,8 @@ fun DriveSettings() {
         TextButton(onClick = { picking = true }) { Text("Choose") }
     }
     for ((label, about, on, set) in listOf(
-        Quad("Sync reading positions", "Last page, bookmarks, favourites, tags and a few settings follow you to your other devices. Matched by file name.", p.syncState) { v: Boolean -> p.syncState = v },
-        Quad("Sync the Synced folder", "PDFs in Documents/PDF+/Synced are copied to a \"PDF+ Sync\" folder in your Drive and to your other devices. Newest copy wins. Deleting is never synced.", p.syncFiles) { v: Boolean -> p.syncFiles = v },
+        Quad("Sync reading positions", "Last page, bookmarks, favourites, tags and a few settings follow you to your other devices. Matched by document identity.", p.syncState) { v: Boolean -> p.syncState = v },
+        Quad("Sync the Synced folder", "PDFs in the app’s Synced folder are copied to a \"PDF+ Sync\" folder in your Drive and to your other devices. Conflicting edits are kept for review. Removing a file from sync on this device leaves the existing Drive copy.", p.syncFiles) { v: Boolean -> p.syncFiles = v },
     )) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) { Text(label); Text(about, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         Switch(on, set)
@@ -170,7 +174,7 @@ fun DriveFiles() {
                     }
                 }
                 if (items?.isEmpty() == true && problem.isEmpty()) item { Text("No PDFs in the chosen Drive folders.", Modifier.padding(24.dp)) }
-                item { Text("Opening a Drive file keeps a copy in Documents/PDF+/Drive. Changes you make are saved to that copy, not back to Drive.", Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall) }
+                item { Text("Opening a Drive file saves an editable copy on this device. Edits to that copy stay on this device.", Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall) }
             }
         }
     }

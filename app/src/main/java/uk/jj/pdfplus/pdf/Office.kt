@@ -31,7 +31,7 @@ object Office {
     private const val XML = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
 
     fun toDocx(input: String, out: String, password: String? = null, progress: (Int, Int) -> Unit = { _, _ -> }) {
-        val d = PdfDoc.open(input, password)
+        val d = PdfDoc.open(input, password, trackRevision = false)
         try {
             require(d.copyAllowed) { "This PDF restricts copying" }
             val body = StringBuilder()
@@ -86,7 +86,7 @@ object Office {
     }
 
     fun toXlsx(input: String, out: String, password: String? = null, progress: (Int, Int) -> Unit = { _, _ -> }) {
-        val d = PdfDoc.open(input, password)
+        val d = PdfDoc.open(input, password, trackRevision = false)
         try {
             require(d.copyAllowed) { "This PDF restricts copying" }
             val sheets = ArrayList<String>()

@@ -81,7 +81,7 @@ object Library {
                 if (batch.isEmpty()) break
                 for (f in batch) {
                     withContext(MuBg) {
-                        val n = runCatching { val d = PdfDoc.open(f.path); try { d.pageCount } finally { d.close() } }.getOrDefault(-1)
+                        val n = runCatching { val d = PdfDoc.open(f.path, trackRevision = false); try { d.pageCount } finally { d.close() } }.getOrDefault(-1)
                         App.db.setPages(f.path, if (n > 0) n else -1)
                     }
                 }
@@ -105,7 +105,7 @@ object Library {
         val pages = ArrayList<Pair<Int, String>>()
         try {
             if (f.size > 300L * 1024 * 1024) { App.db.setIndexed(f.path); return }
-            val d = PdfDoc.open(f.path)
+            val d = PdfDoc.open(f.path, trackRevision = false)
             try {
                 if (!d.copyAllowed) { App.db.setIndexed(f.path); return }
                 val n = minOf(d.pageCount, 1500)
@@ -150,7 +150,7 @@ object Library {
         cachedThumb(f)?.let { return it }
         return withContext(MuBg) {
             runCatching {
-                val d = PdfDoc.open(f.path)
+                val d = PdfDoc.open(f.path, trackRevision = false)
                 try {
                     val b = d.thumbnail(0, 220)
                     FileOutputStream(File(App.thumbDir(), key(f.path, f.mtime) + ".jpg")).use { b.compress(Bitmap.CompressFormat.JPEG, 82, it) }
@@ -189,8 +189,8 @@ object Library {
         return ok
     }
 
-    fun moveTo(f: PdfFile, dir: File): Boolean =
-        relocate(f, uniqueFile(dir, File(f.path).name), f.source)
+    fun moveTo(f: PdfFile, dir: File, target: File = uniqueFile(dir, File(f.path).name)): Boolean =
+        relocate(f, target, f.source)
 
     fun setPrivate(f: PdfFile, private: Boolean): Boolean {
         val dir = if (private) App.privateDir() else App.outputDir()

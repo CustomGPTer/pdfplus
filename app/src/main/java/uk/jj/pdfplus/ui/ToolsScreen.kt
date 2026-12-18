@@ -1,6 +1,6 @@
 package uk.jj.pdfplus.ui
 
-import android.app.Activity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -48,7 +48,6 @@ import uk.jj.pdfplus.MuBg
 import uk.jj.pdfplus.data.Library
 import uk.jj.pdfplus.data.PdfFile
 import uk.jj.pdfplus.extras.Ocr
-import uk.jj.pdfplus.pdf.NeedsPassword
 import uk.jj.pdfplus.pdf.Office
 import uk.jj.pdfplus.pdf.PdfTools
 import uk.jj.pdfplus.reader.Reader
@@ -85,9 +84,17 @@ private val out get() = ToolJobs.outputDirectory
 @Composable
 fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     val ctx = LocalContext.current
+    val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
     var picking by remember { mutableStateOf<T?>(null) }
-    var params by remember { mutableStateOf<Pair<T, List<PdfFile>>?>(null) }
+    var params by remember { mutableStateOf<Triple<T, List<PdfFile>, Map<String, String>>?>(null) }
+    var inputRequest by remember { mutableStateOf<PdfInputRequest?>(null) }
+    var pendingJob by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        val job = pendingJob
+        pendingJob = null
+        job?.invoke()
+    }
     val busy = ToolJobs.busy
     val progress = ToolJobs.progress
     var createBlank by remember { mutableStateOf(false) }
@@ -99,7 +106,15 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     var scanScript by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("Latin") }
 
     fun run(label: String, work: suspend ((Int, Int) -> Unit) -> Result) {
-        ToolJobs.run(label, work)
+        if (ToolJobs.busy != null || pendingJob != null) return
+        val permission = android.Manifest.permission.POST_NOTIFICATIONS
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ctx.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            !App.prefs.bool("askedPdfJobNotifications")) {
+            App.prefs.set("askedPdfJobNotifications", true)
+            pendingJob = { ToolJobs.run(label, work) }
+            askNotifications.launch(permission)
+        } else ToolJobs.run(label, work)
     }
     fun named(f: PdfFile, suffix: String, ext: String = "pdf") = Library.uniqueFile(out, f.name.removeSuffix(".pdf") + " ($suffix).$ext")
 
@@ -168,11 +183,19 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     }
     val pickAny = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        run("Converting to PDF") {
-            val src = withContext(kotlinx.coroutines.Dispatchers.IO) { ctx.importUri(uri, App.workFile("convert").also { it.deleteRecursively() }) } ?: throw RuntimeException("the file could not be read")
-            val target = Library.uniqueFile(out, src.name.substringBeforeLast('.') + ".pdf")
-            withContext(MuBg) { PdfTools.anyToPdf(src.absolutePath, target.absolutePath) }
-            Result(listOf(target), "Converted to PDF.")
+        scope.launch {
+            val src = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                ctx.importUri(uri, App.workFile("convert").also { it.deleteRecursively() })
+            }
+            if (src == null) ctx.toast("The file could not be read.") else {
+                inputRequest = PdfInputRequest(listOf(src), warnSigned = true) { passwords ->
+                    run("Converting to PDF") {
+                        val target = Library.uniqueFile(out, src.name.substringBeforeLast('.') + ".pdf")
+                        withContext(MuBg) { PdfTools.anyToPdf(src.absolutePath, target.absolutePath, passwords[src.path]) }
+                        Result(listOf(target), "Converted to PDF.")
+                    }
+                }
+            }
         }
     }
 
@@ -200,9 +223,11 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
         scanOptions = false
                 val opts = GmsDocumentScannerOptions.Builder().setGalleryImportAllowed(true).setPageLimit(60)
                     .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG).setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL).build()
-                GmsDocumentScanning.getClient(opts).getStartScanIntent(ctx as Activity)
-                    .addOnSuccessListener { scanLauncher.launch(IntentSenderRequest.Builder(it).build()) }
-                    .addOnFailureListener { ctx.toast("The scanner could not start. It needs Google Play services and may be downloading on first use; try again in a minute.") }
+                if (activity == null) ctx.toast("The scanner could not open from this screen.") else {
+                    GmsDocumentScanning.getClient(opts).getStartScanIntent(activity)
+                        .addOnSuccessListener { scanLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+                        .addOnFailureListener { ctx.toast("The scanner could not start. It needs Google Play services and may be downloading on first use. Try again in a minute.") }
+                }
     }
     var editShortcut by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(shortcut) {
@@ -229,7 +254,15 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                 }
             }
         }
-        item { Text("Results are saved in Documents/PDF+ and the original file is never changed.", Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall) }
+        item {
+            if (android.os.Build.VERSION.SDK_INT >= 33 && App.prefs.bool("askedPdfJobNotifications") &&
+                ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                TextButton(onClick = {
+                    ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+                }) { Text("Enable job notifications") }
+            }
+        }
     }
 
     if (createBlank) {
@@ -264,26 +297,37 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
         FilePickerDialog(if (t == T.COMPARE) "Pick original, then revision" else if (t == T.MERGE) "Pick the PDFs to merge, in order" else if (multi) "Pick one or more PDFs" else "Pick a PDF", multi = multi, onDismiss = { picking = null }) { files ->
             picking = null
             val f = files.first()
-            when (t) {
+            val proceed: (Map<String, String>) -> Unit = { passwords ->
+                when (t) {
                 T.COMPARE -> if (files.size != 2) ctx.toast("Choose exactly two PDFs, original first.") else run("Comparing pages") { p ->
                     val target = named(f, "comparison")
-                    val n = withContext(MuBg) { uk.jj.pdfplus.pdf.RevisionDiff.compare(f.path, files[1].path, target, p) }
+                    val n = withContext(MuBg) { uk.jj.pdfplus.pdf.RevisionDiff.compare(f.path, files[1].path, target, passwords[f.path], passwords[files[1].path], p) }
                     if (n == 0) Result(emptyList(), "No visual differences found at the comparison resolution.")
                     else Result(listOf(target), "$n changed page(s). The report compares pages by their position in each file.")
                 }
                 T.MERGE -> if (files.size < 2) ctx.toast("Pick at least two PDFs to merge.") else run("Merging") { p ->
-                    val target = named(f, "merged"); withContext(MuBg) { PdfTools.merge(files.map { it.path }, target.absolutePath, p) }; Result(listOf(target), "${files.size} PDFs merged.")
+                    val target = named(f, "merged"); withContext(MuBg) { PdfTools.merge(files.map { it.path }, target.absolutePath, p, passwords) }; Result(listOf(target), "${files.size} PDFs merged.")
                 }
-                T.FLATTEN -> run("Flattening") { val target = named(f, "flattened"); withContext(MuBg) { PdfTools.flatten(f.path, target.absolutePath) }; Result(listOf(target), "Flattened copy saved.") }
-                T.PDF2DOCX -> run("Converting to Word") { p -> batch(files, "text", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", p) { input, target -> Office.toDocx(input.path, target.path) } }
-                T.PDF2XLSX -> run("Converting to Excel") { p -> batch(files, "tables", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", p) { input, target -> Office.toXlsx(input.path, target.path) } }
-                T.PDF2TXT -> run("Saving text") { p -> batch(files, "text", "txt", "text/plain", p) { input, target -> PdfTools.toText(input.path, target.path) } }
-                else -> params = t to files
+                T.FLATTEN -> run("Flattening") { val target = named(f, "flattened"); withContext(MuBg) { PdfTools.flatten(f.path, target.absolutePath, passwords[f.path]) }; Result(listOf(target), "Flattened copy saved.") }
+                T.PDF2DOCX -> run("Converting to Word") { p -> batch(files, "text", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", p) { input, target -> Office.toDocx(input.path, target.path, passwords[input.path]) } }
+                T.PDF2XLSX -> run("Converting to Excel") { p -> batch(files, "tables", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", p) { input, target -> Office.toXlsx(input.path, target.path, passwords[input.path]) } }
+                T.PDF2TXT -> run("Saving text") { p -> batch(files, "text", "txt", "text/plain", p) { input, target -> PdfTools.toText(input.path, target.path, passwords[input.path]) } }
+                    else -> params = Triple(t, files, passwords)
+                }
+            }
+            if (t == T.UNLOCK) proceed(emptyMap()) else {
+                inputRequest = PdfInputRequest(
+                    files.map { File(it.path) },
+                    warnSigned = t in setOf(T.MERGE, T.FLATTEN, T.OCR, T.SPLIT, T.COMPRESS, T.PROTECT, T.NUMBERS, T.HEADFOOT, T.WATERMARK),
+                    ready = proceed,
+                )
             }
         }
     }
 
-    params?.let { (t, files) ->
+    inputRequest?.let { PdfPasswordGate(it) { inputRequest = null } }
+
+    params?.let { (t, files, passwords) ->
         val f = files.first()
         val close = { params = null }
         when (t) {
@@ -298,7 +342,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                     close()
                     run("Recognising $script text") { progress ->
                         val target = named(f, "searchable")
-                        val count = Ocr.makeSearchable(f.path, target.path, progress, script, range.value)
+                        val count = Ocr.makeSearchable(f.path, target.path, progress, script, range.value, passwords[f.path])
                         if (count == 0) { target.delete(); Result(emptyList(), "No new text found on the selected pages.") }
                         else Result(listOf(target), "$count pages made searchable.")
                     }
@@ -308,7 +352,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                 val n = remember { Field("Pages in each file", "1", number = true) }
                 FormDialog("Split", listOf(n), "Split", "${f.name} has ${f.pages} pages.", onDismiss = close) {
                     close(); val every = n.value.toIntOrNull()?.coerceAtLeast(1) ?: 1
-                    run("Splitting") { val list = withContext(MuBg) { PdfTools.split(f.path, every, out, f.name.removeSuffix(".pdf")) }; Result(list, "Split into ${list.size} files.") }
+                    run("Splitting") { val list = withContext(MuBg) { PdfTools.split(f.path, every, out, f.name.removeSuffix(".pdf"), passwords[f.path]) }; Result(list, "Split into ${list.size} files.") }
                 }
             }
             T.COMPRESS -> {
@@ -319,7 +363,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                     close()
                     run("Compressing") { p ->
                         batch(files, "smaller", progress = p) { input, target ->
-                            check(PdfTools.compress(input.path, target.path, level) > 0) { "This setting produced no size saving" }
+                            check(PdfTools.compress(input.path, target.path, level, password = passwords[input.path]) > 0) { "This setting produced no size saving" }
                         }
                     }
                 }
@@ -334,7 +378,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                         Row(verticalAlignment = Alignment.CenterVertically) { Text(l, Modifier.weight(1f)); Switch(v, set) }
                 }) {
                     if (open.value.isEmpty() && owner.value.isEmpty()) ctx.toast("Enter at least one password.")
-                    else { close(); run("Protecting") { p -> batch(files, "protected", progress = p) { input, target -> PdfTools.protect(input.path, target.path, open.value, owner.value, print, copy, edit, annotate) } } }
+                    else { close(); run("Protecting") { p -> batch(files, "protected", progress = p) { input, target -> PdfTools.protect(input.path, target.path, open.value, owner.value, print, copy, edit, annotate, passwords[input.path]) } } }
                 }
             }
             T.UNLOCK -> {
@@ -351,13 +395,13 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Bottom centre", "Bottom right", "Top right").forEachIndexed { i, l -> val v = intArrayOf(0, 1, 4)[i]; FilterChip(pos == v, { pos = v }, { Text(l) }) } }
                     Row(verticalAlignment = Alignment.CenterVertically) { Text("Skip the first page", Modifier.weight(1f)); Switch(skip, { skip = it }) }
                 }) {
-                    close(); run("Adding numbers") { val target = named(f, "numbered"); withContext(MuBg) { PdfTools.pageNumbers(f.path, target.absolutePath, pos, start.value.toIntOrNull() ?: 1, fmt.value, 10f, skip) }; Result(listOf(target), "Numbered copy saved.") }
+                    close(); run("Adding numbers") { val target = named(f, "numbered"); withContext(MuBg) { PdfTools.pageNumbers(f.path, target.absolutePath, pos, start.value.toIntOrNull() ?: 1, fmt.value, 10f, skip, passwords[f.path]) }; Result(listOf(target), "Numbered copy saved.") }
                 }
             }
             T.HEADFOOT -> {
                 val h = remember { Field("Header") }; val ft = remember { Field("Footer") }
                 FormDialog("Header and footer", listOf(h, ft), "Add", "Use {n} for the page number and {total} for the last page.", onDismiss = close) {
-                    close(); run("Adding header and footer") { val target = named(f, "headed"); withContext(MuBg) { PdfTools.headerFooter(f.path, target.absolutePath, h.value, ft.value, 9f) }; Result(listOf(target), "Copy saved.") }
+                    close(); run("Adding header and footer") { val target = named(f, "headed"); withContext(MuBg) { PdfTools.headerFooter(f.path, target.absolutePath, h.value, ft.value, 9f, passwords[f.path]) }; Result(listOf(target), "Copy saved.") }
                 }
             }
             T.WATERMARK -> {
@@ -368,7 +412,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                     Row(verticalAlignment = Alignment.CenterVertically) { Text("Diagonal", Modifier.weight(1f)); Switch(diagonal, { diagonal = it }) }
                 }) {
                     close(); if (text.value.isNotBlank()) run("Adding watermark") { p ->
-                        batch(files, "watermarked", progress = p) { input, target -> PdfTools.watermark(input.path, target.path, text.value, (420f / maxOf(3, text.value.length)).coerceIn(28f, 96f), opacity, if (diagonal) 45f else 0f, 0xFF808080.toInt()) }
+                        batch(files, "watermarked", progress = p) { input, target -> PdfTools.watermark(input.path, target.path, text.value, (420f / maxOf(3, text.value.length)).coerceIn(28f, 96f), opacity, if (diagonal) 45f else 0f, 0xFF808080.toInt(), passwords[input.path]) }
                     }
                 }
             }
@@ -380,8 +424,8 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                 }) {
                     close(); run("Saving pictures") { p ->
                         val dir = File(out, f.name.removeSuffix(".pdf") + " pages").apply { mkdirs() }
-                        val list = withContext(MuBg) { PdfTools.toImages(f.path, dir, f.name.removeSuffix(".pdf"), dpi, jpeg, progress = p) }
-                        Result(list, "${list.size} picture(s) saved in Documents/PDF+/${dir.name}.", if (jpeg) "image/jpeg" else "image/png")
+                        val list = withContext(MuBg) { PdfTools.toImages(f.path, dir, f.name.removeSuffix(".pdf"), dpi, jpeg, progress = p, password = passwords[f.path]) }
+                        Result(list, "${list.size} picture(s) exported.", if (jpeg) "image/jpeg" else "image/png")
                     }
                 }
             }
@@ -392,7 +436,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     busy?.let { BusyDialog(it, progress, ToolJobs::requestCancel) }
     ToolJobs.result?.let { r ->
         AlertDialog(onDismissRequest = { ToolJobs.result = null }, title = { Text("Operation result") },
-            text = { Text(r.message + if (r.files.size == 1) "\n\nSaved as Documents/PDF+/${r.files[0].name}" else "") },
+            text = { Text(r.message + if (r.files.isEmpty()) "" else "\n\nSaved to " + App.outputLocation(if (r.files.size == 1) r.files[0] else r.files[0].parentFile!!)) },
             confirmButton = {
                 if (r.files.isEmpty()) TextButton(onClick = { ToolJobs.result = null }) { Text("OK") }
                 else TextButton(onClick = { ToolJobs.result = null; val f = r.files.first(); if (f.name.endsWith(".pdf", true)) Reader.open(f.absolutePath) else ctx.openWith(f, r.mime) }) { Text("Open") }

@@ -14,10 +14,10 @@ import kotlin.math.roundToInt
 
 /** Compares pages at the same position, including rendered text, drawings and scans. */
 object RevisionDiff {
-    fun compare(before: String, after: String, out: File, progress: (Int, Int) -> Unit): Int {
-        val a = PdfDoc.open(before)
+    fun compare(before: String, after: String, out: File, beforePassword: String? = null, afterPassword: String? = null, progress: (Int, Int) -> Unit): Int {
+        val a = PdfDoc.open(before, beforePassword, trackRevision = false)
         try {
-            val b = PdfDoc.open(after)
+            val b = PdfDoc.open(after, afterPassword, trackRevision = false)
             try { return compareOpened(a, b, out, progress) } finally { b.close() }
         } finally { a.close() }
     }

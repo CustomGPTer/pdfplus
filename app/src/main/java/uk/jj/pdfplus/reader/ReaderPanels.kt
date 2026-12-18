@@ -295,12 +295,21 @@ private fun PagesPanel(s: Session, onClose: () -> Unit) {
     val selected = remember { mutableStateListOf<Int>() }
     var confirmDelete by remember { mutableStateOf(false) }
     var cropping by remember { mutableStateOf(false) }
+    var insertRequest by remember(s) { mutableStateOf<uk.jj.pdfplus.ui.PdfInputRequest?>(null) }
     val pickPdf = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val f = uri?.let { ctx.importUri(it, App.workFile("insert").also { d -> d.deleteRecursively() }, "pdf") } ?: return@rememberLauncherForActivityResult
-        val at = (selected.maxOrNull() ?: (s.pageCount - 1)) + 1
-        s.edit(structure = true) { PageOps.insertFrom(it, at, f.absolutePath) }
-        selected.clear()
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            val f = withContext(kotlinx.coroutines.Dispatchers.IO) { ctx.importUri(uri, App.workFile("insert").also { it.deleteRecursively() }, "pdf") }
+            if (f == null) ctx.toast("Could not open the PDF to insert.") else {
+                insertRequest = uk.jj.pdfplus.ui.PdfInputRequest(listOf(f), warnSigned = true) { passwords ->
+                    val at = (selected.maxOrNull() ?: (s.pageCount - 1)) + 1
+                    s.edit(structure = true) { PageOps.insertFrom(it, at, f.absolutePath, passwords[f.path]) }
+                    selected.clear()
+                }
+            }
+        }
     }
+    insertRequest?.let { uk.jj.pdfplus.ui.PdfPasswordGate(it) { insertRequest = null } }
     fun arrange(order: List<Int>, keep: List<Int>) { s.edit(structure = true) { PageOps.arrange(it, order) }; selected.clear(); selected.addAll(keep) }
     val grid = rememberLazyGridState()
     var source by remember { mutableIntStateOf(-1) }
@@ -361,8 +370,8 @@ private fun PagesPanel(s: Session, onClose: () -> Unit) {
                 s.save {
                     scope.launch {
                         val out = Library.uniqueFile(App.outputDir(), s.name.removeSuffix(".pdf") + " (pages).pdf")
-                        val ok = withContext(MuBg) { runCatching { PdfTools.extract(s.path, pages, out.absolutePath); true }.getOrDefault(false) }
-                        if (ok) { Library.register(out); ctx.toast("Saved ${pages.size} page(s) to Documents/PDF+/${out.name}") } else ctx.toast("Could not extract those pages.")
+                        val ok = withContext(MuBg) { runCatching { PdfTools.extract(s.path, pages, out.absolutePath, s.authorisedPassword); true }.getOrDefault(false) }
+                        if (ok) { Library.register(out); ctx.toast("Saved ${pages.size} page(s) to ${App.outputLocation(out)}") } else ctx.toast("Could not extract those pages.")
                     }
                 }
             }) { Text("Extract") }

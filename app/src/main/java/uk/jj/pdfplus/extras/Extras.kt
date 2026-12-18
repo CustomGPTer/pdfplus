@@ -88,6 +88,7 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
     fun sample() { tts.speak("This is how this voice sounds when it reads your document.", TextToSpeech.QUEUE_FLUSH, null, "sample") }
 
     fun start(s: Session, fromPage: Int) {
+        if (!ready) { s.toast = "The Android speech engine is unavailable. Check the text-to-speech settings on this device."; return }
         session = s; page = fromPage; index = 0; chunkStart = 0; stopped = false; speaking = true
         scope.launch { loadPage(); speakCurrent() }
     }
@@ -141,32 +142,79 @@ object Ocr {
         else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    private suspend fun recognise(client: com.google.mlkit.vision.text.TextRecognizer, bmp: android.graphics.Bitmap): List<Pair<String, android.graphics.Rect>> =
-        suspendCancellableCoroutine { cont ->
-            client.process(InputImage.fromBitmap(bmp, 0))
-                .addOnSuccessListener { text ->
-                    val lines = text.textBlocks.flatMap { block -> block.lines.mapNotNull { line -> line.boundingBox?.let { line.text to it } } }
-                    if (cont.isActive) cont.resume(lines)
-                }.addOnFailureListener { if (cont.isActive) cont.resumeWith(Result.failure(it)) }
-        }
+    private data class RecognisedWord(val text: String, val rect: android.graphics.Rect)
 
-    suspend fun makeSearchable(input: String, out: String, progress: (Int, Int) -> Unit, script: String = "Latin", range: String = ""): Int = withContext(MuBg) {
-        val reader = PdfDoc.open(input)
+    private suspend fun recognise(
+        client: com.google.mlkit.vision.text.TextRecognizer, bmp: android.graphics.Bitmap
+    ): List<List<RecognisedWord>> = suspendCancellableCoroutine { cont ->
+        client.process(InputImage.fromBitmap(bmp, 0)).addOnSuccessListener { text ->
+            val lines = text.textBlocks.flatMap { block ->
+                block.lines.map { line ->
+                    line.elements.mapNotNull { word -> word.boundingBox?.let { RecognisedWord(word.text, it) } }
+                        .ifEmpty { listOfNotNull(line.boundingBox?.let { RecognisedWord(line.text, it) }) }
+                }
+            }
+            if (cont.isActive) cont.resume(lines)
+        }.addOnFailureListener { if (cont.isActive) cont.resumeWith(Result.failure(it)) }
+    }
+
+    internal fun isAlreadySearchable(text: String, bounds: android.graphics.RectF, words: List<uk.jj.pdfplus.pdf.Para>): Boolean {
+        fun normalise(value: String) = java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFKC)
+            .lowercase(java.util.Locale.ROOT).filterNot { it.isWhitespace() }
+        val value = normalise(text)
+        val area = bounds.width() * bounds.height()
+        if (area <= 0f) return true
+        var covered = 0f
+        for (word in words) {
+            val a = word.rect
+            val intersection = android.graphics.RectF()
+            if (!intersection.setIntersect(a, bounds)) continue
+            val overlap = intersection.width() * intersection.height()
+            if (overlap >= minOf(a.width() * a.height(), area) * 0.45f && normalise(word.text) == value) return true
+            covered += overlap
+        }
+        return covered >= area * 0.70f
+    }
+
+    suspend fun makeSearchable(input: String, out: String, progress: (Int, Int) -> Unit, script: String = "Latin", range: String = "", password: String? = null): Int = withContext(MuBg) {
+        val reader = PdfDoc.open(input, password, trackRevision = false)
         try {
             val selected = uk.jj.pdfplus.pdf.PageSelection.parse(range, reader.pageCount)
-            val pdf = PdfTools.openPdf(input)
+            val pdf = PdfTools.openPdf(input, password)
             try {
                 val recognizer = client(script)
                 try {
                     var done = 0
                     for ((k, i) in selected.withIndex()) {
                         progress(k, selected.size)
-                        if (reader.pageText(i).isNotBlank()) continue
                         reader.measureMore(i, 1)
                         val s = reader.sizes[i]
                         val scale = minOf(4f, 2200f / max(s[0], s[1]))
                         val bmp = reader.render(i, scale, 0, 0, maxOf(1, (s[0] * scale).toInt()), maxOf(1, (s[1] * scale).toInt()), false)
-                        val lines = try { recognise(recognizer, bmp).map { (t, r) -> PdfTools.OcrLine(t, r.left / scale + s[2], r.top / scale + s[3], r.width() / scale, r.height() / scale) } } finally { bmp.recycle() }
+                        val recognised = try { recognise(recognizer, bmp) } finally { bmp.recycle() }
+                        val existing = reader.textWords(i)
+                        val lines = buildList {
+                            for (line in recognised) {
+                                val words = ArrayList<String>()
+                                val bounds = android.graphics.RectF()
+                                fun finish() {
+                                    if (words.isNotEmpty() && !bounds.isEmpty) {
+                                        add(PdfTools.OcrLine(words.joinToString(" "), bounds.left, bounds.top, bounds.width(), bounds.height()))
+                                    }
+                                    words.clear()
+                                    bounds.setEmpty()
+                                }
+                                for (word in line) {
+                                    val r = word.rect
+                                    val rect = android.graphics.RectF(r.left / scale + s[2], r.top / scale + s[3], r.right / scale + s[2], r.bottom / scale + s[3])
+                                    if (isAlreadySearchable(word.text, rect, existing)) finish() else {
+                                        words.add(word.text)
+                                        bounds.union(rect)
+                                    }
+                                }
+                                finish()
+                            }
+                        }
                         if (lines.isNotEmpty()) { PdfTools.unicodeTextLayer(pdf, i, lines); done++ }
                     }
                     progress(selected.size, selected.size)

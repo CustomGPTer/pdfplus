@@ -122,6 +122,19 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
     var tabs by remember { mutableStateOf(false) }
     val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 720
     var confirmRedact by remember { mutableStateOf(false) }
+    var copySignatureWarning by remember(s) { mutableStateOf<Boolean?>(null) }
+    fun makeCopy(flatten: Boolean) {
+        copyDialog(s, flatten) { ok, f ->
+            ctx.toast(if (ok) "Saved to ${App.outputLocation(f)}" else "Could not save the copy. Reopen the current PDF if it has changed on disk.")
+        }
+    }
+    fun requestCopy(flatten: Boolean) {
+        s.view?.commitInk()
+        scope.launch {
+            val warn = s.read { it.signatureCount > 0 && (flatten || it.hasChanges || it.pdf?.wasRepaired() == true) } == true
+            if (warn) copySignatureWarning = flatten else makeCopy(flatten)
+        }
+    }
     val night = s.colourMode == "night"
 
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -183,8 +196,8 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
                                 if (App.prefs.aiEnabled) item("Ask AI", s.doc?.copyAllowed == true) { panel = Panel.AI }
                                 HorizontalDivider()
                                 item("Save", s.unsaved) { s.save { ctx.toast("Saved") } }
-                                item("Save a copy") { copyDialog(s, false) { ok, f -> ctx.toast(if (ok) "Copy saved to Documents/PDF+/${f.name}" else "Could not save the copy") } }
-                                item("Save a flattened copy") { copyDialog(s, true) { ok, f -> ctx.toast(if (ok) "Flattened copy saved to Documents/PDF+/${f.name}" else "Could not save the copy") } }
+                                item("Save a copy") { requestCopy(false) }
+                                item("Save a flattened copy") { requestCopy(true) }
                                 item("Share") { s.save { ctx.shareFiles(listOf(File(s.path))) } }
                                 item("Print", s.doc?.printAllowed == true) { s.save { s.printFrom(ctx) } }
                                 item("Properties") { panel = Panel.PROPERTIES }
@@ -266,6 +279,13 @@ fun ReaderScreen(s: Session, speaker: Speaker, onBack: () -> Unit) {
             } }
         }, confirmButton = { TextButton(onClick = { tabs = false; Reader.saveAndClose(visible) }) { Text("Save and close all") } },
            dismissButton = { TextButton(onClick = { tabs = false }) { Text("Done") } })
+    }
+    copySignatureWarning?.let { flatten ->
+        ConfirmDialog("Digitally signed PDF", "This output may show changes after signing or invalidate its existing signatures. Open Signatures in the saved copy to check the result.", "Save copy",
+            { copySignatureWarning = null }) {
+            copySignatureWarning = null
+            makeCopy(flatten)
+        }
     }
     if (confirmRedact) ConfirmDialog("Apply redactions?", "Everything under the redaction marks in this document is removed for good and replaced with black boxes. This cannot be undone after you save.", "Redact", { confirmRedact = false }) {
         scope.launch {
@@ -495,11 +515,10 @@ private fun ReaderDialogs(s: Session, onPanel: (Panel) -> Unit) {
                             val w = doc.rawWidget(d.page, idx) ?: return@read false
                             val signer = DigitalId.signer(id)
                             val done = w.sign(signer, 31, null, reason.value.ifBlank { null }, place.value.ifBlank { null })
-                            if (done) doc.save()
                             done
                         } == true
                         s.afterChange(d.page)
-                        ctx.toast(if (ok) "Signed and saved." else "Signing failed.")
+                        if (ok) s.save { ctx.toast("Signed and saved.") } else ctx.toast("Signing failed.")
                         if (s.tool == RTool.CERT_SIGN) s.pickTool(RTool.CERT_SIGN)
                     }
                 }
