@@ -171,8 +171,8 @@ object Editor {
         val ref = pdf.createObject().also { it.writeObject(widget) }
         var annots = pageObj.get("Annots")
         if (annots == null || annots.isNull) { annots = pdf.newArray(); pageObj.put("Annots", annots) }
-        annots.resolve().push(ref)
-        acroForm(pdf).get("Fields").resolve().push(ref)
+        annots.resolve().append(ref)
+        acroForm(pdf).get("Fields").resolve().append(ref)
     }
 
     private fun uniqueName(pdf: PDFDocument, base: String): String {
@@ -291,9 +291,9 @@ object PageOps {
                 }
                 to.put("T", "PDFPlus copy " + to.asIndirect())
                 check(fields != null && fields.isArray) { "This document has an invalid form field tree" }
-                fields.push(to)
+                fields.append(to)
             }
-            annotations.push(to)
+            annotations.append(to)
         }
         target.put("Annots", annotations)
     }

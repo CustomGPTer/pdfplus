@@ -274,7 +274,7 @@ fun HomeTab(needsAccess: Boolean, onGrant: () -> Unit, onTool: (String) -> Unit)
             if (recent.isNotEmpty()) item { SectionTitle("Recent") }
             items(recent, key = { it.path }) { f -> FileRow(f, { Reader.open(f.path) }, actions) }
             if (recent.isEmpty()) item {
-                Text(if (total == 0) "No PDFs found yet. Open one from another app, or scan a document from the Tools tab." else "$total PDFs found. Open one from the Files tab and it will appear here.", Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (total == 0) "No PDFs found yet. Open one from another app, or scan a document from the Tools tab." else "$total PDF${if (total == 1) "" else "s"} found. Open one from the Files tab and it will appear here.", Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

@@ -229,9 +229,9 @@ object PdfTools {
         val cm = "${f(inv.a)} ${f(inv.b)} ${f(inv.c)} ${f(inv.d)} ${f(inv.e)} ${f(inv.f)} cm\n"
         val old = obj.get("Contents")
         val arr = doc.newArray()
-        arr.push(doc.addStream("q\n"))
-        if (old != null && !old.isNull) { if (old.isArray) for (k in 0 until old.size()) arr.push(old.get(k)) else arr.push(old) }
-        arr.push(doc.addStream("\nQ\nq\n$cm$body\nQ\n"))
+        arr.append(doc.addStream("q\n"))
+        if (old != null && !old.isNull) { if (old.isArray) for (k in 0 until old.size()) arr.append(old.get(k)) else arr.append(old) }
+        arr.append(doc.addStream("\nQ\nq\n$cm$body\nQ\n"))
         obj.put("Contents", arr)
         pg.destroy()
     }

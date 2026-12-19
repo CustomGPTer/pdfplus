@@ -287,7 +287,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                 run("Creating document") {
                     val target = Library.uniqueFile(out, "$base.pdf")
                     withContext(MuBg) { PdfTools.blank(target, if (landscape) h else w, if (landscape) w else h, n) }
-                    Result(listOf(target), "$n pages · $paper")
+                    Result(listOf(target), "$n page${if (n == 1) "" else "s"} · $paper")
                 }
             }
         }
@@ -344,7 +344,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                         val target = named(f, "searchable")
                         val count = Ocr.makeSearchable(f.path, target.path, progress, script, range.value, passwords[f.path])
                         if (count == 0) { target.delete(); Result(emptyList(), "No new text found on the selected pages.") }
-                        else Result(listOf(target), "$count pages made searchable.")
+                        else Result(listOf(target), "$count page${if (count == 1) "" else "s"} made searchable.")
                     }
                 }
             }
