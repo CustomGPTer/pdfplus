@@ -212,7 +212,7 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
     if (scanOptions) FormDialog("Scan settings", emptyList(), "Open scanner", onDismiss = { scanOptions = false }, extra = {
         @Composable fun options(label: String, values: List<String>, selected: String, choose: (String) -> Unit) {
             Text(label, style = MaterialTheme.typography.labelLarge)
-            Row(Modifier.horizontalScroll(rememberScrollState())) { values.forEach { FilterChip(it == selected, { choose(it) }, { Text(it) }) } }
+            Row(Modifier.horizontalScroll(rememberScrollState())) { values.forEach { FilterChip(it == selected, { choose(it) }, { Text(Ocr.label(it)) }) } }
         }
         options("Paper", listOf("A4", "A3", "Letter", "Image size"), paper) { paper = it }
         options("Colour", listOf("Colour", "Greyscale", "Black and white"), colour) { colour = it }
@@ -336,11 +336,11 @@ fun ToolsTab(shortcut: String? = null, consumed: () -> Unit = {}) {
                 var script by remember { mutableStateOf("Latin") }
                 FormDialog("Make searchable", listOf(range), "Recognise", "Select the writing system and pages, for example 1, 3-5. Existing text is retained.", onDismiss = close, extra = {
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        for (item in Ocr.scripts) FilterChip(script == item, { script = item }, { Text(item) })
+                        for (item in Ocr.scripts) FilterChip(script == item, { script = item }, { Text(Ocr.label(item)) })
                     }
                 }) {
                     close()
-                    run("Recognising $script text") { progress ->
+                    run("Recognising ${Ocr.label(script)} text") { progress ->
                         val target = named(f, "searchable")
                         val count = Ocr.makeSearchable(f.path, target.path, progress, script, range.value, passwords[f.path])
                         if (count == 0) { target.delete(); Result(emptyList(), "No new text found on the selected pages.") }

@@ -134,6 +134,9 @@ class Speaker(ctx: Context, private val scope: CoroutineScope) {
 object Ocr {
     val scripts = listOf("Latin", "Chinese", "Devanagari", "Japanese", "Korean")
 
+    /** What each script is called on screen; the stored value stays as above. */
+    fun label(script: String) = if (script == "Latin") "English and European" else script
+
     private fun client(script: String) = when (script) {
         "Chinese" -> TextRecognition.getClient(com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions.Builder().build())
         "Devanagari" -> TextRecognition.getClient(com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions.Builder().build())
